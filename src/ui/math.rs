@@ -425,7 +425,7 @@ impl<'a> Flow<'a> {
         let mut start = 0;
         let mut length = 0;
         for (index, ch) in text.char_indices() {
-            let glyph_width = self.p.run_width(ch.encode_utf16(&mut [0; 2]), self.font);
+            let glyph_width = self.p.run_width(ch.encode_utf16(&mut [0; 2]), self.word_font(ch));
             if index > start && length + glyph_width > self.width {
                 self.push(self.word_part(&text[start..index], offset + start));
                 start = index;
@@ -436,11 +436,30 @@ impl<'a> Flow<'a> {
         self.push(self.word_part(&text[start..], offset + start));
     }
 
+    fn word_font(&self, ch: char) -> usize {
+        // These symbols can occur in ordinary text even when the surrounding
+        // span is not parsed as math. Use the bundled font, keeping the actual
+        // Unicode characters (and their selection offsets) unchanged.
+        if "⟨⟩≜≔⊖⊕⊗∗".contains(ch) { font_index(MathStyle::Roman, 1) } else { self.font }
+    }
+
     fn word_part(&self, text: &str, offset: usize) -> FlowLine {
-        let content: Vec<_> = text.encode_utf16().collect();
-        let (width, stops) = self.p.run_stops(&content, text, self.font, offset);
-        let drawing = NativeMath::text_run(content, self.font, width, self.ascent, self.descent);
-        FlowLine { drawing, stops }
+        let mut part = FlowLine::empty();
+        let mut start = 0;
+        while start < text.len() {
+            let run = &text[start..];
+            let font = self.word_font(run.chars().next().unwrap());
+            let length = run.char_indices().find(|&(_, ch)| self.word_font(ch) != font)
+                .map_or(run.len(), |(index, _)| index);
+            let run = &run[..length];
+            let content: Vec<_> = run.encode_utf16().collect();
+            let (width, stops) = self.p.run_stops(&content, run, font, offset + start);
+            let left = part.drawing.width;
+            part.stops.extend(stops.into_iter().map(|(x, at)| (left + x, at)));
+            part.drawing.place(NativeMath::text_run(content, font, width, self.ascent, self.descent), left, 0);
+            start += length;
+        }
+        part
     }
 
     fn finish_line(&mut self, offset: usize) {
@@ -572,5 +591,65 @@ mod tests {
         assert!(line.bounds.left > bounds.left);
         assert_eq!(line.stops.iter().map(|&(_, byte)| byte).collect::<Vec<_>>(), [0, 3, 7, 10, 13]);
         assert!(line.stops.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+    }
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+
+    #[test]
+    fn a_long_display_superscript_is_drawn_above_its_variable() {
+        unsafe {
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            assert!(!dc.is_null());
+            let fonts = super::super::make_fonts(96);
+            let painter = Painter { dc, fonts };
+            let layout = NativeMath::display(&painter, r"\mathrm{Label}_{𝑝}(𝜏^{𝑟𝑒𝑝𝑙𝑎𝑦})", 600, 96).unwrap();
+            assert!(layout.marks.iter().any(|mark| match mark {
+                Mark::Text { content, origin, .. } =>
+                    String::from_utf16_lossy(content) == "𝑟𝑒𝑝𝑙𝑎𝑦" && origin.y < 0,
+                _ => false,
+            }));
+            assert!(layout.marks.iter().any(|mark| match mark {
+                Mark::Text { content, font, origin } =>
+                    String::from_utf16_lossy(content).contains("Label")
+                        && *font == font_index(MathStyle::Roman, 0) && origin.y == 0,
+                _ => false,
+            }));
+            for font in fonts { DeleteObject(font); }
+            DeleteDC(dc);
+        }
+    }
+
+    #[test]
+    fn plain_text_with_math_punctuation_uses_supported_glyphs_and_preserves_offsets() {
+        unsafe {
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            assert!(!dc.is_null());
+            let fonts = super::super::make_fonts(96);
+            let painter = Painter { dc, fonts };
+            let source = "⟨input⟩∗";
+            let part = Flow::new(&painter, 0, 600).word_part(source, 12);
+            assert_eq!(part.stops.first(), Some(&(0, 12)));
+            assert_eq!(part.stops.last(), Some(&(part.drawing.width, 12 + source.len())));
+            let mut checked = 0;
+            for mark in part.drawing.marks {
+                let Mark::Text { content, font, .. } = mark else { continue; };
+                if font == font_index(MathStyle::Roman, 1) {
+                    let previous = SelectObject(dc, fonts[font]);
+                    let mut glyphs = vec![0; content.len()];
+                    let result = GetGlyphIndicesW(dc, content.as_ptr(), content.len() as i32,
+                        glyphs.as_mut_ptr(), GGI_MARK_NONEXISTING_GLYPHS);
+                    SelectObject(dc, previous);
+                    assert_eq!(result as usize, content.len());
+                    assert!(glyphs.iter().all(|&glyph| glyph != 0xffff));
+                    checked += glyphs.len();
+                }
+            }
+            assert_eq!(checked, 3);
+            for font in fonts { DeleteObject(font); }
+            DeleteDC(dc);
+        }
     }
 }

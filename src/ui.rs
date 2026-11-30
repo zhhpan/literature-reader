@@ -1099,9 +1099,6 @@ impl RowContent {
         }
     }
 
-    fn pending_translation_height(self, minimum: i32) -> i32 {
-        if matches!(self.kind, RowKind::ListTranslation { first: false, .. }) { 0 } else { minimum }
-    }
 }
 
 fn measure_translation(
@@ -1112,7 +1109,7 @@ fn measure_translation(
     };
     let minimum = scale(20, dpi);
     let Some((text, ranges)) = reader.displayed_translation(block) else {
-        return (content.pending_translation_height(minimum), None);
+        return (0, None);
     };
     let font = content.translation_font(document);
     let layout = NativeText::layout(p, span_runs(text, ranges), font, width, dpi);
@@ -1223,8 +1220,6 @@ impl PaperPaint<'_> {
                     copy.push(CopyTarget { rect: clip_rect(bounds, self.body), index: block_index, translation: true });
                 }
                 layout.draw(self.p, bounds, alignment, ink);
-            } else {
-                self.p.wrapped_text_aligned("待翻译", SMALL, MUTED, bounds, alignment);
             }
         }
     }
@@ -1437,8 +1432,7 @@ mod tests {
         assert_eq!(rows[12].translated_block(&document), None);
         assert_eq!(rows[14].translated_block(&document), Some(11));
         assert_eq!(rows[15].translated_block(&document), Some(12));
-        assert_eq!(rows[14].pending_translation_height(20), 20);
-        assert_eq!(rows[15].pending_translation_height(20), 0);
+
         let saved_reference = ReadingPosition::Bilingual {
             block: 8, page: 1, left: 0.0, top: 7.0, section: Section::TranslatedReference,
         };

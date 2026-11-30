@@ -117,39 +117,49 @@ pub fn extract(path: &Path) -> Result<Document, String> {
         let result = run(command("pdftotext").args(["-enc", "UTF-8", "-tsv"]).arg(&path).arg("-"));
         (result, images.join().unwrap_or_else(|_| Err("读取图片位置失败".into())))
     });
-    let pages = parse_layout(&layout?)?;
+    let mut pages = parse_layout(&layout?)?;
+    let mut notices = Vec::new();
+    let images = images.unwrap_or_else(|error| {
+        notices.push(format!("图片位置读取失败，仍可查看原始页面。{error}"));
+        HashMap::new()
+    });
+    let size = body_size(&pages);
+    remove_running_margins(&mut pages, size);
+    let columns: Vec<_> = pages.iter().map(page_columns).collect();
+    let stacked_displays: Vec<_> = pages.iter_mut().zip(&columns)
+        .map(|(page, columns)| take_stacked_displays(page, columns, size)).collect();
     let hyphenation = Hyphenation::from_lines(pages.iter().flat_map(|page| page.groups.iter().flatten())
         .map(|line| line.text.as_str()));
-    let size = body_size(&pages);
-    let repeated_margins = repeated_margin_lines(&pages);
     let main_page = pages.iter().take(2).find(|page| page.groups.iter().flatten().any(|line| starts_abstract(&line.text)))
         .unwrap_or(&pages[0]);
     let title_group = find_title(main_page, size);
     let title = title_group.map(|group| join_lines(&main_page.groups[group], None))
         .or_else(|| metadata_title(&path))
         .unwrap_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().into_owned());
-    let mut notices = Vec::new();
-    let images = images.unwrap_or_else(|error| {
-        notices.push(format!("图片位置读取失败，仍可查看原始页面。{error}"));
-        HashMap::new()
-    });
 
     let mut blocks = Vec::new();
     let mut references = false;
     let mut empty_pages = Vec::new();
     let mut assets_by_page = HashMap::new();
-    let columns: Vec<_> = pages.iter().map(page_columns).collect();
-    for (page, page_columns) in pages.iter().zip(&columns) {
+    for ((page, page_columns), stacked) in pages.iter().zip(&columns).zip(stacked_displays) {
         if page.groups.is_empty() {
             empty_pages.push(page.number.to_string());
         }
         let title_here = title_group.filter(|_| page.number == main_page.number);
-        let mut page_blocks = text_blocks(page, size, &repeated_margins, title_here, &hyphenation);
+        let mut page_blocks = text_blocks(page, size, title_here, &hyphenation);
         join_aligned_fragments(&mut page_blocks);
+        join_multiline_headings(&mut page_blocks, size);
+        group_display_fragments(&mut page_blocks, page_columns, size);
         join_equation_fragments(&mut page_blocks);
         join_display_assignments(&mut page_blocks, page);
+        page_blocks.extend(stacked);
         attach_equation_numbers(&mut page_blocks, page.width);
-        let assets = add_assets(page, &mut page_blocks, page_columns, images.get(&page.number));
+        let assets = add_assets(
+            page,
+            &mut page_blocks,
+            page_columns,
+            images.get(&page.number),
+        );
         if !assets.is_empty() {
             assets_by_page.insert(page.number, assets);
         }
@@ -201,8 +211,32 @@ pub fn render_block_refined(path: &Path, document: &Document, index: usize, dpi:
     } else {
         block.bounds
     };
-    let padding = if matches!(block.kind, BlockKind::Figure | BlockKind::Table) { 1.0 } else { 4.0 };
-    render(path, block.page, dpi, Some((bounds, padding)))
+    let crop = if block.kind == BlockKind::Equation {
+        (equation_render_bounds(block, &document.blocks), 0.0)
+    } else {
+        let padding = if matches!(block.kind, BlockKind::Figure | BlockKind::Table) { 1.0 } else { 4.0 };
+        (bounds, padding)
+    };
+    render(path, block.page, dpi, Some(crop))
+}
+
+fn equation_render_bounds(block: &Block, siblings: &[Block]) -> Bounds {
+    let b = block.bounds;
+    let mut crop = Bounds { left: b.left - 4.0, right: b.right + 4.0,
+        top: b.top - 4.0, bottom: b.bottom + 4.0 };
+    for other in siblings.iter().filter(|other| other.page == block.page) {
+        let o = other.bounds;
+        if o.overlap_x(crop) <= 0.0 { continue; }
+        // Keep the usual breathing room, except where it would copy part of
+        // a neighbouring line of text into the formula image.
+        if o.bottom <= b.top {
+            crop.top = crop.top.max((o.bottom + 0.75).min(b.top));
+        }
+        if o.top >= b.bottom {
+            crop.bottom = crop.bottom.min((o.top - 0.75).max(b.bottom));
+        }
+    }
+    crop
 }
 
 fn render(path: &Path, page: usize, dpi: u32, crop: Option<(Bounds, f32)>) -> Result<Vec<u8>, String> {
@@ -560,25 +594,84 @@ fn is_author_affiliation(text: &str) -> bool {
         || ["大学", "学院", "研究院", "研究所", "实验室"].iter().any(|part| lower.contains(part))
 }
 
+// A wrapped affiliation may lose its identifying noun on the second line.
+fn wrapped_affiliation(previous: &Line, line: &Line, next: &Line, body: f32) -> bool {
+    is_author_affiliation(&previous.text) && !previous.text.contains('@')
+        && (is_author_affiliation(&next.text) || next.text.contains(',') && is_byline(&next.text))
+        && line.text.split_whitespace().next().is_some_and(|word| {
+            matches!(word, "and" | "of" | "for" | "at" | "in" | "und" | "et" | "de")
+        })
+        && line.text.split_whitespace().count() <= 8
+        && !line.text.ends_with(['.', '!', '?', ':', '。'])
+        && ((line.bounds.left - previous.bounds.left).abs() <= body * 0.7
+            || (line.bounds.center() - previous.bounds.center()).abs() <= body * 0.7)
+        && ((line.bounds.left - next.bounds.left).abs() <= body
+            || (line.bounds.center() - next.bounds.center()).abs() <= body)
+}
+
 fn normalized_margin(text: &str) -> String {
     text.chars().filter(|character| !character.is_ascii_digit()).collect::<String>().trim().to_lowercase()
 }
 
-fn is_margin(line: &Line, page: &Page) -> bool {
-    line.bounds.top < page.height * 0.08 || line.bounds.bottom > page.height * 0.92
-}
-
-fn repeated_margin_lines(pages: &[Page]) -> HashSet<String> {
-    let mut seen = HashMap::new();
-    for page in pages {
-        let margins = page.groups.iter().filter(|group| group.len() == 1)
-            .map(|group| &group[0]).filter(|line| is_margin(line, page))
-            .map(|line| normalized_margin(&line.text)).collect::<HashSet<_>>();
-        for text in margins {
-            *seen.entry(text).or_insert(0) += 1;
+// A location is only a candidate; matching content/numbering on another page
+// is required before dropping a line. Compare original line coordinates, not
+// Poppler's grouping: a footer may share a group with the final text column.
+fn remove_running_margins(pages: &mut [Page], body: f32) {
+    #[derive(Debug)]
+    enum Signature { Number(i64), Text(String) }
+    let body = body.max(8.0);
+    let mut candidates = Vec::new();
+    for page in pages.iter() {
+        let lines: Vec<_> = page.groups.iter().flatten().filter(|line| !line.text.is_empty()).collect();
+        for line in &lines {
+            let top = line.bounds.top < page.height * 0.16;
+            let bottom = line.bounds.bottom > page.height * 0.84;
+            if (!top && !bottom) || line.font_height() > body * 1.13 { continue; }
+            let y = if top { line.bounds.top } else { page.height - line.bounds.bottom };
+            // No line closer to this edge, and a visible separation from text
+            // on the other side. Multiple strings on the same baseline are OK.
+            let clear = lines.iter().all(|other| {
+                let delta = if top { other.bounds.top - line.bounds.top }
+                    else { line.bounds.bottom - other.bounds.bottom };
+                delta.abs() < body * 0.36 || delta >= body * 1.32
+            });
+            if !clear { continue; }
+            let raw = line.text.trim();
+            let signature = if raw.bytes().all(|c| c.is_ascii_digit()) {
+                let Ok(n) = raw.parse::<i64>() else { continue; };
+                Signature::Number(n - page.number as i64)
+            } else {
+                if raw.chars().count() > 96 || known_heading(raw)
+                    || strip_section_number(raw) != raw
+                    || starts_list_item(raw) { continue; }
+                let normalized = normalized_margin(raw);
+                if normalized.chars().filter(|c| c.is_alphabetic()).count() < 3 { continue; }
+                Signature::Text(normalized)
+            };
+            let x = (line.bounds.left + line.bounds.right) * 0.5 / page.width;
+            candidates.push((page.number, top, y, x, line.bounds, signature));
         }
     }
-    seen.into_iter().filter(|(_, count)| *count >= 2).map(|(text, _)| text).collect()
+    let mut remove: HashMap<usize, Vec<Bounds>> = HashMap::new();
+    for (number, top, y, x, bounds, signature) in &candidates {
+        let supporting = candidates.iter().any(|(other, other_top, other_y, other_x, _, sig)| {
+            if number == other || top != other_top || (y - other_y).abs() > body * 0.8 { return false; }
+            let aligned = (x - other_x).abs() < 0.045;
+            match (signature, sig) {
+                (Signature::Number(a), Signature::Number(b)) =>
+                    a == b && (aligned || (x + other_x - 1.0).abs() < 0.045),
+                (Signature::Text(a), Signature::Text(b)) => aligned && a == b,
+                _ => false,
+            }
+        });
+        if supporting { remove.entry(*number).or_default().push(*bounds); }
+    }
+    for page in pages {
+        for group in &mut page.groups {
+            group.retain(|line| !remove.get(&page.number).is_some_and(|bounds| bounds.contains(&line.bounds)));
+        }
+        page.groups.retain(|group| !group.is_empty());
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -645,7 +738,7 @@ fn collect_list_groups(blocks: &[Block], body: f32) -> HashMap<usize, usize> {
     groups
 }
 
-fn text_blocks(page: &Page, body: f32, margins: &HashSet<String>, title: Option<usize>, hyphenation: &Hyphenation) -> Vec<Block> {
+fn text_blocks(page: &Page, body: f32, title: Option<usize>, hyphenation: &Hyphenation) -> Vec<Block> {
     let mut blocks = Vec::new();
     let leading = line_spacing(page).unwrap_or(body.max(9.0) * 1.12);
     let authors = title.and_then(|title| author_band(page, title, body));
@@ -663,21 +756,35 @@ fn text_blocks(page: &Page, body: f32, margins: &HashSet<String>, title: Option<
             blocks.push(make_block(page.number, BlockKind::Title, group, hyphenation));
             continue;
         }
-        if group.len() == 1 && is_margin(&group[0], page) {
-            let text = &group[0].text;
-            if text.chars().all(|character| character.is_ascii_digit()) || margins.contains(&normalized_margin(text)) {
-                continue;
-            }
-        }
         let mut start = 0;
         let mut kind = classify(&group[0]);
         for index in 1..group.len() {
             let line = &group[index];
             let last = &group[index - 1];
-            let next_kind = classify(line);
+            let mut next_kind = classify(line);
+            if kind == BlockKind::Author && next_kind == BlockKind::Paragraph
+                && authors.is_some_and(|(start, end)| (start..end).contains(&line.bounds.top))
+                && group.get(index + 1).is_some_and(|next| {
+                    (line.bounds.top - last.bounds.top) <= leading * 1.32
+                        && (next.bounds.top - line.bounds.top) <= leading * 1.45
+                        && wrapped_affiliation(last, line, next, body)
+                })
+            {
+                next_kind = BlockKind::Author;
+            }
             let gap = line.bounds.top - last.bounds.bottom;
             let baseline_gap = line.bounds.top - last.bounds.top;
             let new_indent = line.bounds.left - last.bounds.left > body.max(8.0) * 0.8;
+            // A right-wrapped citation can look exactly like a caption or
+            // appendix heading when evaluated without the preceding line.
+            if kind == BlockKind::Paragraph && sentence_expects_object(&last.text)
+                && (0.0..=leading * 1.35).contains(&baseline_gap)
+                && (line.bounds.left - last.bounds.left).abs() <= body
+                && (next_kind == BlockKind::Caption
+                    || next_kind == BlockKind::Heading && starts_appendix(&line.text))
+            {
+                next_kind = BlockKind::Paragraph;
+            }
             let starts_item = next_kind == BlockKind::Paragraph && starts_list_item(&line.text);
             let item = (kind == BlockKind::Paragraph).then(|| ListMarker::from_text(&group[start].text)).flatten();
             let continues_item = item.is_some() && next_kind == BlockKind::Paragraph && !starts_item
@@ -708,6 +815,14 @@ fn text_blocks(page: &Page, body: f32, margins: &HashSet<String>, title: Option<
             {
                 continue;
             }
+            // A short final line plus added leading marks a new paragraph
+            // even when the next paragraph has no first-line indentation.
+            let starts_after_short_tail = kind == BlockKind::Paragraph && next_kind == BlockKind::Paragraph
+                && index >= start + 2 && baseline_gap >= leading * 1.12
+                && last.bounds.width() < group[index - 2].bounds.width() * 0.66
+                && (line.bounds.left - last.bounds.left).abs() < body * 0.55
+                && last.text.ends_with(['.', '!', '?', '。', '！', '？'])
+                && line.text.starts_with(|ch| char::is_uppercase(ch) || is_cjk(ch));
             let starts_section = matches!(next_kind, BlockKind::Caption | BlockKind::Heading);
             let changes_equation = (kind == BlockKind::Equation) != (next_kind == BlockKind::Equation);
             let displaced_equation = kind == BlockKind::Equation && next_kind == BlockKind::Equation
@@ -716,7 +831,7 @@ fn text_blocks(page: &Page, body: f32, margins: &HashSet<String>, title: Option<
             let leaves_caption = kind == BlockKind::Caption;
             if starts_section || changes_equation || displaced_equation || changes_authorship || leaves_caption || kind == BlockKind::Heading
                 || baseline_gap > leading * 1.42 || starts_item || introduces_list
-                || starts_indented_paragraph
+                || starts_indented_paragraph || starts_after_short_tail
                 || starts_reference_entry(&line.text)
             {
                 blocks.push(make_block(page.number, kind, &group[start..index], hyphenation));
@@ -727,6 +842,12 @@ fn text_blocks(page: &Page, body: f32, margins: &HashSet<String>, title: Option<
         blocks.push(make_block(page.number, kind, &group[start..], hyphenation));
     }
     blocks
+}
+
+fn sentence_expects_object(text: &str) -> bool {
+    text.split_whitespace().next_back().is_some_and(|word| {
+        matches!(word.to_ascii_lowercase().as_str(), "in" | "of" | "from" | "by" | "see" | "within" | "to" | "the" | "as")
+    })
 }
 
 fn line_spacing(page: &Page) -> Option<f32> {
@@ -841,7 +962,11 @@ fn known_heading(text: &str) -> bool {
 
 fn is_heading(line: &Line, body: f32) -> bool {
     let text = &line.text;
-    if known_heading(text) {
+    // A wrapped sentence can end in the same word as a section heading.
+    // Do not let normalization erase the evidence that it is running prose.
+    if known_heading(text) && !(text.starts_with(char::is_lowercase)
+        && text.ends_with(['.', '。', ',', ';', '!', '?']))
+    {
         return true;
     }
     let name = strip_section_number(text);
@@ -857,7 +982,7 @@ fn looks_like_equation(text: &str) -> bool {
     if text.contains("://") || text.contains("&") && text.contains(".php?") {
         return false;
     }
-    let operators = "=<>≤≥≠≡≈∈∉∑∏∫√⊂⊆⊢⇒⇔↦∀∃×±∧∨→←∂∞∥⇥∪∩∝⇝";
+    let operators = "≜≔⊖⊕⊗=<>≤≥≠≡≈∈∉∑∏∫√⊂⊆⊢⇒⇔↦∀∃×±∧∨→←∂∞∥⇥∪∩∝⇝";
     let operator_count = text.chars().filter(|character| operators.contains(*character)).count();
     let words = || text.split(|character: char| !character.is_ascii_alphabetic());
     let prose = words().filter(|word| word.len() >= 3 && !word.bytes().all(|byte| byte.is_ascii_uppercase())).count();
@@ -897,6 +1022,85 @@ fn join_aligned_fragments(blocks: &mut Vec<Block>) {
                 blocks[index].kind = BlockKind::Heading;
             }
             blocks[other].text.clear();
+        }
+    }
+    blocks.retain(|block| !block.text.is_empty());
+}
+
+fn join_multiline_headings(blocks: &mut Vec<Block>, body: f32) {
+    for i in 0..blocks.len() {
+        if blocks[i].kind != BlockKind::Heading || blocks[i].text.is_empty() { continue; }
+        loop {
+            let previous = blocks[i].bounds;
+            let Some(next) = (i + 1..blocks.len()).find(|&j| !blocks[j].text.is_empty()) else { break; };
+            let b = &blocks[next];
+            let gap = b.bounds.top - previous.bottom;
+            let left = (b.bounds.left - previous.left).abs();
+            let numbered = strip_section_number(&b.text) != b.text;
+            let same_alignment = left <= body * 0.6 || (b.bounds.left >= previous.left
+                && b.bounds.left <= previous.left + body * 2.6 && b.bounds.right <= previous.right);
+            if b.kind != BlockKind::Heading || numbered || is_appendix_boundary(&b.text)
+                || known_heading(&b.text) || !same_alignment || !(-1.0..=body * 0.7).contains(&gap)
+            { break; }
+            let tail = std::mem::take(&mut blocks[next].text);
+            let bounds = blocks[next].bounds;
+            append_word(&mut blocks[i].text, &tail);
+            blocks[i].bounds = previous.union(bounds);
+        }
+    }
+    blocks.retain(|block| !block.text.is_empty());
+}
+
+// A display formula may be extracted as disconnected symbols or as several
+// baselines. Regroup the pieces before prose is reflowed.
+fn group_display_fragments(blocks: &mut Vec<Block>, columns: &PageColumns, body: f32) {
+    for i in 0..blocks.len() {
+        if blocks[i].kind != BlockKind::Equation || blocks[i].text.is_empty() { continue; }
+        let anchor = blocks[i].bounds;
+        let lane = columns.lane(anchor);
+        loop {
+            let bounds = blocks[i].bounds;
+            let neighbor = blocks.iter().enumerate().find(|(j, block)| {
+                if *j == i || !matches!(block.kind, BlockKind::Paragraph | BlockKind::Equation)
+                    || block.text.is_empty() || starts_list_item(&block.text)
+                    || columns.lane(block.bounds) != lane { return false; }
+                let b = block.bounds;
+                let dx = (bounds.left - b.right).max(b.left - bounds.right);
+                let dy = (bounds.top - b.bottom).max(b.top - bounds.bottom);
+                let (earlier, later) = if b.top < bounds.top {
+                    (&block.text, &blocks[i].text)
+                } else {
+                    (&blocks[i].text, &block.text)
+                };
+                if bounds.overlap_x(b) >= bounds.width().min(b.width()) * 0.65
+                    && (-body * 0.25..=body * 0.92).contains(&dy)
+                    && (b.top - anchor.bottom).max(anchor.top - b.bottom) <= body * 2.5
+                    && earlier.contains(['=', '≔', '≜', '≡', '≤', '≥', '⇔'])
+                    && looks_like_equation(earlier)
+                    && later.starts_with(['∧', '∨', '⇔', '⇒', '≤', '≥', '='])
+                    && looks_like_equation(later)
+                {
+                    return true;
+                }
+                if !block.text.chars().any(|ch| matches!(ch,
+                        '𝑎'..='𝟿' | 'ˆ' | '√' | '∑' | '±' | '∫' | '−'))
+                    || block.text.split(|ch: char| !ch.is_ascii_alphabetic()).any(|w| w.len() >= 3)
+                { return false; }
+                // Bound the distance from the seed as well as the growing box.
+                let vertical = if block.kind == BlockKind::Equation { body * 0.18 } else { body * 0.65 };
+                dx <= body * 1.8 && dy <= vertical
+                    && (b.top - anchor.bottom).max(anchor.top - b.bottom) <= body * 2.5
+            }).map(|(j, _)| j);
+            let Some(neighbor) = neighbor else { break; };
+            let other = blocks[neighbor].bounds;
+            let mut fragment = std::mem::take(&mut blocks[neighbor].text);
+            if other.top + body * 0.35 < bounds.top {
+                append_word(&mut fragment, &blocks[i].text);
+                blocks[i].text = fragment;
+            } else {
+                append_word(&mut blocks[i].text, &fragment);
+            }
+            blocks[i].bounds = bounds.union(other);
         }
     }
     blocks.retain(|block| !block.text.is_empty());
@@ -1025,8 +1229,10 @@ fn paragraph_continues(
     left: &Block, right: &Block, previous: ParagraphLocation, next: ParagraphLocation, body: f32,
 ) -> bool {
     let end = left.text.trim_end_matches(['”', '’', '"', '\'', ')', ']']);
+    let continuation_start = right.text.chars().next().is_some_and(|ch| ch.is_lowercase() || is_cjk(ch))
+        || sentence_expects_object(end) && right.text.chars().next().is_some_and(|ch| ch.is_alphanumeric());
     if end.ends_with(['.', '!', '?', ':', '。', '！', '？', '：'])
-        || !right.text.starts_with(char::is_lowercase) || starts_list_item(&right.text)
+        || !continuation_start || starts_list_item(&right.text)
         || next.first_line_indent > body * 0.55
     {
         return false;
@@ -1059,6 +1265,114 @@ fn equation_number(text: &str) -> bool {
     text.strip_prefix('(').and_then(|value| value.strip_suffix(')')).is_some_and(|value| {
         value.chars().any(|c| c.is_ascii_digit()) && value.len() <= 10 && value.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
     })
+}
+
+// PDF text extractors expose the text above and below a fraction bar as
+// separate lines, and may place those lines in the same flow as nearby prose.
+// Claim the geometry before turning the remaining lines into paragraphs.
+fn take_stacked_displays(page: &mut Page, columns: &PageColumns, body: f32) -> Vec<Block> {
+    let em = body.max(6.0);
+    let mut lines: Vec<_> = page.groups.iter().enumerate().flat_map(|(g, group)|
+        group.iter().enumerate().filter(|(_, line)| short_math_line(&line.text))
+            .map(move |(l, line)| ((g, l), line))).collect();
+    let cy = |b: Bounds| (b.top + b.bottom) * 0.5;
+    lines.sort_by(|(_, a), (_, b)| cy(a.bounds).total_cmp(&cy(b.bounds))
+        .then_with(|| a.bounds.left.total_cmp(&b.bounds.left)));
+    let mut claimed: HashSet<(usize, usize)> = HashSet::new();
+    let mut displays = Vec::new();
+    for &(seed_key, seed) in &lines {
+        if claimed.contains(&seed_key) || !seed.text.contains(['=', '≈', '≃', '≔', '≜', '≡']) {
+            continue;
+        }
+        let a = seed.bounds;
+        let y = cy(a);
+        let lane = columns.lane(a);
+        let lo = lines.partition_point(|(_, line)| cy(line.bounds) < y - em * 1.3);
+        let hi = lines.partition_point(|(_, line)| cy(line.bounds) <= y + em * 1.3);
+        let pool: Vec<_> = lines[lo..hi].iter().copied().filter(|(key, line)| {
+            !claimed.contains(key) && columns.lane(line.bounds) == lane
+        }).collect();
+        let x_gap = |b: Bounds, c: Bounds| (b.left - c.right).max(c.left - b.right);
+        let tier = |line: &Line| !line.text.contains(['=', '≈', '≃', '≔', '≜', '≡'])
+            && line.text.chars().any(char::is_alphanumeric);
+        let mut pairs = Vec::new();
+        for (ui, (uk, upper)) in pool.iter().enumerate() {
+            let u = upper.bounds;
+            if !(em * 0.25..=em * 1.3).contains(&(y - cy(u))) || !tier(upper) { continue; }
+            for (lk, lower) in pool.iter().skip(ui + 1) {
+                let l = lower.bounds;
+                if !(em * 0.25..=em * 1.3).contains(&(cy(l) - y)) || !tier(lower) { continue; }
+                if u.overlap_x(l) >= u.width().min(l.width()) * 0.60
+                    && (u.center() - l.center()).abs() <= u.width().max(l.width()) * 0.42 + em * 0.28
+                    && l.top - u.bottom >= em * 0.22
+                {
+                    pairs.push((*uk, *lk, u.union(l)));
+                }
+            }
+        }
+        let Some(&(up, down, stack)) = pairs.iter().filter(|(_, _, b)| {
+            x_gap(a, *b) <= em * 1.65 && b.center() >= a.left - em * 0.75
+        }).min_by(|(_, _, a1), (_, _, b1)| x_gap(a, *a1).total_cmp(&x_gap(a, *b1)))
+        else { continue; };
+        let mut included = HashSet::from([seed_key, up, down]);
+        let mut bounds = a.union(stack);
+        loop {
+            let previous = included.len();
+            for &(upper, lower, b) in &pairs {
+                if x_gap(bounds, b) <= em * 1.65 {
+                    included.extend([upper, lower]);
+                    bounds = bounds.union(b);
+                }
+            }
+            for &(key, line) in &pool {
+                let b = line.bounds;
+                if (cy(b) - y).abs() <= em * 0.31 && x_gap(bounds, b) <= em * 1.65
+                    && (!line.text.contains(['=', '≈', '≃', '≔', '≜', '≡'])
+                        || b.overlap_x(bounds) >= -em * 0.55)
+                {
+                    included.insert(key);
+                    bounds = bounds.union(b);
+                }
+            }
+            if included.len() == previous { break; }
+        }
+        // Abort if the proposed crop would intersect text we did not claim.
+        // This protects inline formulas, side notes and tightly packed prose.
+        let collides = page.groups.iter().enumerate().any(|(g, group)| group.iter().enumerate()
+            .any(|(l, line)| !included.contains(&(g, l))
+                && bounds.overlap_x(line.bounds) > 1.0
+                && bounds.bottom.min(line.bounds.bottom) - bounds.top.max(line.bounds.top) > 1.0));
+        if collides { continue; }
+        claimed.extend(included.iter().copied());
+        displays.push(Block { page: page.number, kind: BlockKind::Equation, bounds,
+            text: pool.iter().filter(|(key, _)| included.contains(key))
+                .map(|(_, line)| line.text.as_str()).collect::<Vec<_>>().join(" ") });
+    }
+    if !claimed.is_empty() {
+        let groups = std::mem::take(&mut page.groups);
+        for (g, group) in groups.into_iter().enumerate() {
+            let mut run = Vec::new();
+            for (l, line) in group.into_iter().enumerate() {
+                if claimed.contains(&(g, l)) {
+                    if !run.is_empty() { page.groups.push(std::mem::take(&mut run)); }
+                } else {
+                    run.push(line);
+                }
+            }
+            if !run.is_empty() { page.groups.push(run); }
+        }
+    }
+    displays
+}
+
+fn short_math_line(text: &str) -> bool {
+    text.chars().count() <= 130
+        && text.split(|ch: char| !ch.is_ascii_alphabetic()).all(|word| {
+            word.len() <= 2 || matches!(word, "sin" | "cos" | "tan" | "log" | "exp" | "lim" | "max" | "min" | "det")
+        })
+        && text.chars().all(|ch| ch.is_ascii() || matches!(ch,
+            '\u{0370}'..='\u{03ff}' | '\u{1d400}'..='\u{1d7ff}' | '\u{2000}'..='\u{23ff}'
+            | '\u{27c0}'..='\u{2aff}' | 'ˆ' | '˜' | '¯' | '±' | '×' | '÷'))
 }
 
 fn join_equation_fragments(blocks: &mut Vec<Block>) {
@@ -1288,11 +1602,23 @@ fn native_equation_line(line: &Line) -> Option<String> {
             let base_gap = word.bounds.left - base.bounds.right;
             isolated_script(symbol, base.bounds, token, word.bounds, base_gap)
                 .or_else(|| isolated_script(symbol, base.bounds, token, word.bounds, gap))
+                .or_else(|| extended_superscript(symbol, base.bounds, token, word.bounds, base_gap))
         });
         if let Some(marker) = marker {
             if script.is_some_and(|(previous, _)| marker == previous) {
                 text.pop();
             } else {
+                // Keep a multi-letter identifier upright. Without an explicit
+                // group the math parser styles only the last letter as a variable.
+                if script.is_none() && let Some(symbol) = base.map(|base| &line.text[base.text.clone()])
+                    && symbol.len() > 1 && symbol.bytes().all(|byte| byte.is_ascii_alphabetic())
+                    && text.ends_with(symbol)
+                {
+                    text.truncate(text.len() - symbol.len());
+                    text.push_str("\\mathrm{");
+                    text.push_str(symbol);
+                    text.push('}');
+                }
                 text.push(marker);
                 text.push('{');
             }
@@ -1310,6 +1636,18 @@ fn native_equation_line(line: &Line) -> Option<String> {
         }
     }
     Some(text)
+}
+
+// A PDF word can contain a whole superscript label rather than one glyph.
+// Accept it only with tight attachment and a distinctly raised, smaller box.
+fn extended_superscript(base: &str, anchor: Bounds, token: &str, bounds: Bounds, gap: f32) -> Option<char> {
+    ((6..=32).contains(&token.chars().count())
+        && base.ends_with(|ch: char| ch.is_alphanumeric() || ")]}".contains(ch))
+        && token.chars().all(|ch| ch.is_alphanumeric() && !is_cjk(ch))
+        && (-0.8..=1.8).contains(&gap)
+        && bounds.height() <= anchor.height() * 0.82
+        && anchor.bottom - bounds.bottom >= (anchor.height() * 0.23).max(1.8))
+        .then_some('^')
 }
 
 fn isolated_script(base: &str, anchor: Bounds, token: &str, bounds: Bounds, gap: f32) -> Option<char> {
@@ -1567,7 +1905,12 @@ struct Asset {
     caption: Option<Bounds>,
 }
 
-fn add_assets(page: &Page, blocks: &mut Vec<Block>, columns: &PageColumns, images: Option<&Vec<Bounds>>) -> Vec<Asset> {
+fn add_assets(
+    page: &Page,
+    blocks: &mut Vec<Block>,
+    columns: &PageColumns,
+    images: Option<&Vec<Bounds>>,
+) -> Vec<Asset> {
     join_detached_caption_titles(blocks);
     let mut rasters: Vec<Bounds> = Vec::new();
     for &bounds in images.into_iter().flatten() {
@@ -1579,9 +1922,7 @@ fn add_assets(page: &Page, blocks: &mut Vec<Block>, columns: &PageColumns, image
         let duplicate = rasters.iter().any(|other| (other.left - bounds.left).abs() < 1.0
             && (other.top - bounds.top).abs() < 1.0 && (other.right - bounds.right).abs() < 1.0
             && (other.bottom - bounds.bottom).abs() < 1.0);
-        if !duplicate {
-            rasters.push(bounds);
-        }
+        if !duplicate { rasters.push(bounds); }
     }
 
     let mut captions: Vec<_> = blocks.iter().filter(|block| block.kind == BlockKind::Caption).collect();
@@ -1621,7 +1962,9 @@ fn add_assets(page: &Page, blocks: &mut Vec<Block>, columns: &PageColumns, image
             // A wide raster directly above the caption describes the figure more precisely
             // than the space inferred from surrounding text.
             (Some(region), Some(raster)) if is_figure && raster.width() >= region.width() * 0.82
-                && (-3.0..=24.0).contains(&(mark.top - raster.bottom)) => raster,
+                && (-3.0..=24.0).contains(&(mark.top - raster.bottom)) => {
+                    extend_figure_labels(page, raster, region)
+                },
             (Some(region), Some(raster)) => region.union(raster),
             (Some(bounds), None) | (None, Some(bounds)) => bounds,
             (None, None) => continue,
@@ -1738,10 +2081,25 @@ fn vector_figure(page: &Page, blocks: &[Block], caption: Bounds, columns: &PageC
     (bottom - top >= 28.0).then_some(Bounds { top, ..column })
 }
 
+// A raster may cover most of a diagram while separately drawn labels extend
+// beyond it. Include only nearby, short lines inside the inferred figure area.
+fn extend_figure_labels(page: &Page, raster: Bounds, region: Bounds) -> Bounds {
+    page.groups.iter().flatten().filter(|line| {
+        let b = line.bounds;
+        contains_bounds(region, b)
+            && b.top >= raster.top - 3.0 && b.bottom <= raster.bottom + 3.0
+            && b.left <= raster.right + 55.0 && b.right >= raster.left - 55.0
+            && line.text.split_whitespace().count() <= 8
+            && !known_heading(&line.text) && strip_section_number(&line.text) == line.text
+    }).fold(raster, |bounds, line| bounds.union(line.bounds))
+}
+
 struct TableRow {
     bounds: Bounds,
     cells: Vec<f32>,
-    boundary: bool,
+    caption: bool,
+    prose_or_heading: bool,
+    prose_columns: usize,
 }
 
 fn table_region(page: &Page, caption: Bounds, columns: &PageColumns, assets: &[Asset]) -> Option<Bounds> {
@@ -1767,15 +2125,18 @@ fn table_region(page: &Page, caption: Bounds, columns: &PageColumns, assets: &[A
         }) && line.text.split_whitespace().count() >= 6 && prose_word_ratio(&line.text) > 0.60;
         let prose = line.cell_breaks.is_empty() && (prose_column || bounds.width() > column.width() * 0.65
             && line.text.split_whitespace().count() >= 12);
-        let boundary = caption_type(&line.text).is_some() || known_heading(&line.text) || prose;
+        let caption = caption_type(&line.text).is_some();
+        let prose_or_heading = known_heading(&line.text) || prose;
         if let Some(last) = rows.last_mut().filter(|row| (row.bounds.top - bounds.top).abs() <= 3.2) {
             last.bounds = last.bounds.union(bounds);
             last.cells.push(bounds.left);
             last.cells.extend(line.cell_breaks.iter().copied());
-            last.boundary |= boundary;
+            last.caption |= caption;
+            last.prose_or_heading |= prose_or_heading;
+            last.prose_columns += usize::from(prose_column);
         } else {
             let cells = std::iter::once(bounds.left).chain(line.cell_breaks.iter().copied()).collect();
-            rows.push(TableRow { bounds, cells, boundary });
+            rows.push(TableRow { bounds, cells, caption, prose_or_heading, prose_columns: usize::from(prose_column) });
         }
     }
     for row in &mut rows {
@@ -1800,12 +2161,19 @@ fn table_grid<'a>(rows: impl Iterator<Item = &'a TableRow>, edge: f32, below: bo
     for row in rows {
         let near = if below { row.bounds.top } else { row.bounds.bottom };
         let gap = if below { near - previous } else { previous - near };
-        if row.boundary || gap > if selected.is_empty() { 36.0 } else { 18.0 } {
+        if row.caption || row.prose_columns >= 2 || gap > if selected.is_empty() { 36.0 } else { 18.0 } {
             break;
         }
         if row.cells.len() < 2 {
+            // Wrapped description cells can look like body prose on their own.
+            // Admit them only after repeated columns, aligned to a non-first cell.
+            let continuation_cell = selected.len() >= 2
+                && selected.iter().rev().take(3).filter(|other| {
+                    other.cells.iter().skip(1).any(|x| (*x - row.bounds.left).abs() <= 5.0)
+                }).count() >= 2;
+            if row.prose_or_heading && !continuation_cell { break; }
             if !selected.is_empty() {
-                if gap > 7.0 || consecutive_tiers == 2 { break; }
+                if gap > if continuation_cell { 10.5 } else { 7.0 } || consecutive_tiers == 2 { break; }
                 tiers.push(row);
                 consecutive_tiers += 1;
                 previous = if below { row.bounds.bottom } else { row.bounds.top };
@@ -1859,6 +2227,238 @@ fn prose_word_ratio(text: &str) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fixture_line(left: f32, y: f32, width: f32, height: f32, text: &str) -> Line {
+        Line { bounds: Bounds::from_size(left, y, width, height), text: text.into(),
+            last_word_right: None, font_heights: vec![height], cell_breaks: vec![], words: vec![] }
+    }
+
+    #[test]
+    fn a_long_raised_label_is_superscript_but_baseline_text_is_not() {
+        let mut line = fixture_line(100.0, 102.47, 100.0, 7.7, "(𝜏 𝑜𝑟𝑖𝑔𝑖𝑛𝑎𝑙 , 𝜏 𝑟𝑒𝑝𝑙𝑎𝑦 )");
+        let metrics = [(100.0, 102.70, 6.62, 7.70), (107.11, 102.47, 23.22, 2.93),
+            (131.19, 105.12, 1.97, 4.02), (134.34, 105.12, 3.68, 4.02),
+            (138.54, 102.47, 19.80, 2.93), (159.16, 102.70, 2.99, 7.70)];
+        let mut offset = 0;
+        for (token, (left, top, width, height)) in line.text.split(' ').zip(metrics) {
+            line.words.push(Word { bounds: Bounds::from_size(left, top, width, height), text: offset..offset + token.len() });
+            offset += token.len() + 1;
+        }
+        let reconstructed = native_equation_line(&line).unwrap();
+        assert!(reconstructed.contains("𝜏^{𝑜𝑟𝑖𝑔𝑖𝑛𝑎𝑙}"));
+        assert!(reconstructed.contains("𝜏^{𝑟𝑒𝑝𝑙𝑎𝑦}"));
+        assert_eq!(extended_superscript("x", Bounds::from_size(100.0, 102.0, 6.0, 6.0),
+            "unchanged", Bounds::from_size(106.5, 102.0, 30.0, 6.0), 0.5), None);
+    }
+
+    #[test]
+    fn wrapped_author_affiliation_keeps_connective_line_with_its_institution() {
+        let page = Page { number: 1, width: 612.0, height: 792.0, groups: vec![
+            vec![fixture_line(150.0, 100.0, 310.0, 19.0, "A Paper with Wrapped Author Affiliations")],
+            vec![fixture_line(260.0, 136.0, 90.0, 10.0, "Alex Martin ∗")],
+            vec![fixture_line(225.0, 150.0, 162.0, 9.0, "National University of Science"),
+                fixture_line(273.0, 162.0, 66.0, 9.0, "and Engineering"),
+                fixture_line(254.0, 174.0, 104.0, 9.0, "alex@example.edu")],
+            vec![fixture_line(45.0, 204.0, 60.0, 12.0, "Abstract"),
+                fixture_line(45.0, 219.0, 230.0, 9.0, "and engineering requirements affect the result.")],
+        ] };
+        let blocks = text_blocks(&page, 9.0, Some(0), &Hyphenation::from_lines(std::iter::empty()));
+        assert!(blocks.iter().any(|b| b.kind == BlockKind::Author && b.text.contains("\nand Engineering\n")));
+        assert!(blocks.iter().any(|b| b.kind == BlockKind::Paragraph && b.text.starts_with("and engineering requirements")));
+    }
+
+    #[test]
+    fn equation_crop_stops_before_adjacent_prose() {
+        let equation = Block { page: 1, kind: BlockKind::Equation, text: "a = b".into(),
+            bounds: Bounds::from_size(100.0, 40.0, 100.0, 18.0) };
+        let prose = Block { page: 1, kind: BlockKind::Paragraph, text: "Next paragraph.".into(),
+            bounds: Bounds::from_size(50.0, 60.0, 195.0, 8.0) };
+        let crop = equation_render_bounds(&equation, &[prose]);
+        assert_eq!(crop.top, 36.0);
+        assert_eq!(crop.bottom, 59.25);
+    }
+
+    #[test]
+    fn stacked_displays_claim_both_tiers_before_prose_reflow() {
+        let mut page = Page { number: 1, width: 612.0, height: 792.0, groups: vec![vec![
+            fixture_line(320.0, 99.0, 230.0, 8.0, "We first evaluate these two quantities:"),
+            fixture_line(421.0, 110.0, 8.0, 5.0, "𝑢 𝑎"),
+            fixture_line(462.0, 110.0, 8.0, 5.0, "𝑢 𝑏"),
+            fixture_line(400.0, 113.0, 59.0, 8.0, "𝑥 = , 𝑦 ="),
+            fixture_line(473.0, 116.0, 2.0, 4.0, "."),
+            fixture_line(421.0, 122.0, 8.0, 5.0, "𝑣 𝑎"),
+            fixture_line(462.0, 122.0, 8.0, 5.0, "𝑣 𝑏"),
+            fixture_line(320.0, 131.0, 190.0, 8.0, "The second comparison is computed as follows."),
+            fixture_line(409.0, 146.0, 8.0, 5.0, "𝑎"),
+            fixture_line(459.0, 146.0, 8.0, 5.0, "𝑏"),
+            fixture_line(383.0, 149.0, 13.0, 8.0, "𝑝 ="),
+            fixture_line(431.0, 149.0, 16.0, 8.0, "𝑥 +"),
+            fixture_line(481.0, 149.0, 12.0, 8.0, "𝑦."),
+            fixture_line(399.0, 156.0, 30.0, 7.0, "𝑎 + 𝑏"),
+            fixture_line(449.0, 156.0, 30.0, 7.0, "𝑎 + 𝑏"),
+            fixture_line(320.0, 171.0, 200.0, 8.0, "The findings are reported in the table."),
+        ],vec![fixture_line(54.0, 113.0, 220.0, 8.0, "Another column remains independent.")]] };
+        let blocks = take_stacked_displays(&mut page, &PageColumns { width: 612.0, gutters: vec![306.0] }, 9.0);
+        assert_eq!(blocks.len(), 2);
+        assert!(blocks[0].bounds.right >= 475.0 && blocks[0].bounds.bottom >= 127.0);
+        assert!(blocks[1].bounds.right >= 493.0 && blocks[1].bounds.bottom >= 163.0);
+        assert_eq!(page.groups.iter().flatten().count(), 4);
+        assert!(blocks.iter().all(|block| native_equation(block, &page).is_none()));
+    }
+
+    #[test]
+    fn freestanding_equations_and_inline_prose_are_not_claimed_as_fractions() {
+        let mut page = Page { number: 1, width: 612.0, height: 792.0, groups: vec![vec![
+            fixture_line(135.0, 100.0, 90.0, 8.0, "𝑎 = 5"),
+            fixture_line(135.0, 110.0, 90.0, 8.0, "𝑏 = 7"),
+            fixture_line(135.0, 120.0, 90.0, 8.0, "𝑐 = 9"),
+            fixture_line(55.0, 140.0, 200.0, 8.0, "The equation 𝑎 = 5 is in the running text."),
+        ]] };
+        assert!(take_stacked_displays(&mut page, &PageColumns { width: 612.0, gutters: vec![] }, 9.0).is_empty());
+        assert_eq!(page.groups[0].len(), 4);
+    }
+
+    #[test]
+    fn a_sentence_ending_in_a_section_keyword_is_not_a_heading() {
+        let page = Page { number: 1, width: 612.0, height: 792.0, groups: vec![
+            vec![fixture_line(50.0, 100.0, 244.0, 9.0, "We use both datasets for"),
+                 fixture_line(50.0, 111.0, 42.0, 9.0, "evaluation."),
+                 fixture_line(50.0, 124.0, 180.0, 9.0, "The next paragraph begins here.")],
+            vec![fixture_line(50.0, 150.0, 60.0, 13.0, "Evaluation")],
+        ] };
+        let blocks = text_blocks(&page, 9.0, None, &Hyphenation::from_lines(std::iter::empty()));
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[0].text, "We use both datasets for evaluation.");
+        assert_eq!(blocks[1].text, "The next paragraph begins here.");
+        assert_eq!(blocks[2].kind, BlockKind::Heading);
+    }
+
+    #[test]
+    fn a_continued_math_definition_does_not_become_prose_or_absorb_other_displays() {
+        let b = |x, y, w, text: &str, kind| Block {
+            page: 1, kind, text: text.into(), bounds: Bounds::from_size(x, y, w, 9.0),
+        };
+        let mut blocks = vec![
+            b(50.0, 97.0, 240.0, "For this definition, we compare the original and adjusted results.", BlockKind::Paragraph),
+            b(85.0, 112.0, 170.0, "Stable 𝑥 ≜ FirstTerm 𝑥 ⊖ 𝑧", BlockKind::Equation),
+            b(125.0, 126.0, 112.0, "∧ SecondTerm 𝑥", BlockKind::Equation),
+            b(115.0, 143.0, 110.0, "𝑦 = 5", BlockKind::Equation),
+        ];
+        group_display_fragments(&mut blocks, &PageColumns { width: 612.0, gutters: vec![306.0] }, 9.0);
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[1].text, "Stable 𝑥 ≜ FirstTerm 𝑥 ⊖ 𝑧 ∧ SecondTerm 𝑥");
+        assert_eq!(blocks[1].bounds.bottom, 135.0);
+        assert_eq!(blocks[2].text, "𝑦 = 5");
+    }
+
+    #[test]
+    fn table_geometry_keeps_wrapped_descriptions_and_skips_following_body() {
+        let page = Page { number: 1, width: 612.0, height: 792.0, groups: vec![
+            vec![fixture_line(62.0, 110.0, 34.0, 9.0, "Method"),
+                 fixture_line(62.0, 125.0, 42.0, 9.0, "First row"),
+                 fixture_line(62.0, 154.0, 56.0, 9.0, "Second row")],
+            vec![fixture_line(185.0, 110.0, 70.0, 9.0, "Description"),
+                 fixture_line(185.0, 125.0, 351.0, 9.0, "This description extends across the row and wraps onto another line within the cell."),
+                 fixture_line(185.0, 138.0, 351.0, 9.0, "The rest of this description still belongs to the other cell on the first row."),
+                 fixture_line(185.0, 154.0, 354.0, 9.0, "The text in a long description can again span several lines within a single cell."),
+                 fixture_line(185.0, 167.0, 330.0, 9.0, "The end of the description is kept even when there are no more data rows."),
+                 fixture_line(62.0, 181.0, 476.0, 9.0, "This next paragraph is ordinary body text and lies outside the aligned table description.")],
+        ] };
+        let grid = table_region(&page, Bounds::from_size(200.0, 86.0, 205.0, 9.0),
+            &PageColumns { width: 612.0, gutters: vec![] }, &[]).unwrap();
+        assert!(grid.left < 62.0 && grid.right > 539.0);
+        assert!(grid.top < 110.0 && grid.bottom > 176.0 && grid.bottom < 181.0);
+    }
+
+    #[test]
+    fn prose_columns_above_full_width_caption_cannot_become_a_table() {
+        let mut groups = Vec::new();
+        for x in [54.0, 318.0] {
+            groups.push((0..4).map(|i| fixture_line(x, 100.0 + 11.0 * i as f32, 233.0, 9.0,
+                "This is a line of regular text describing the surrounding context.")).collect());
+        }
+        let page = Page { number: 1, width: 612.0, height: 792.0, groups };
+        assert!(table_region(&page, Bounds::from_size(145.0, 150.0, 315.0, 9.0),
+            &PageColumns { width: 612.0, gutters: vec![306.0] }, &[]).is_none());
+    }
+
+    #[test]
+    fn figure_crop_claims_nearby_labels_but_not_lines_below_it() {
+        let page = Page { number: 1, width: 612.0, height: 792.0, groups: vec![vec![
+            fixture_line(54.0, 105.0, 55.0, 8.0, "Input data"),
+            fixture_line(53.0, 205.0, 62.0, 9.0, "Additional details"),
+        ]] };
+        let box_ = extend_figure_labels(&page, Bounds::from_size(105.0, 100.0, 440.0, 90.0),
+            Bounds::from_size(40.0, 94.0, 526.0, 116.0));
+        assert_eq!(box_.left, 54.0);
+        assert_eq!(box_.bottom, 190.0);
+    }
+
+    #[test]
+    fn removes_numbered_footers_inside_text_groups_but_preserves_real_content() {
+        let mut pages: Vec<_> = (1..=4).map(|number| {
+            let left = if number % 2 == 0 { 42.0 } else { 82.0 };
+            let running = if number % 2 == 0 { "Annual review" } else { "Survey committee" };
+            Page { number, width: 612.0, height: 792.0, groups: vec![
+                vec![fixture_line(left, 66.0, 120.0, 8.0, running)],
+                vec![fixture_line(42.0, 96.0, 235.0, 14.0, "A Real Section Heading"),
+                     fixture_line(42.0, 680.0, 415.0, 9.0, "The data cover all regions"),
+                     fixture_line(300.0, 712.0, 12.0, 7.0, &(number + 8).to_string())],
+                vec![fixture_line(42.0, 530.0, 17.0, 9.0, "100")],
+            ] }
+        }).collect();
+        remove_running_margins(&mut pages, 9.0);
+        for page in pages {
+            let result: Vec<_> = page.groups.iter().flatten().map(|line| line.text.as_str()).collect();
+            assert_eq!(result, ["A Real Section Heading", "The data cover all regions", "100"]);
+        }
+    }
+
+    #[test]
+    fn keeps_unique_top_line_and_number_when_no_margin_pattern_is_available() {
+        let mut pages = [Page { number: 1, width: 612.0, height: 792.0, groups: vec![
+            vec![fixture_line(42.0, 65.0, 200.0, 9.0, "Single-page abstract")],
+            vec![fixture_line(52.0, 720.0, 14.0, 8.0, "99")],
+        ] }];
+        remove_running_margins(&mut pages, 9.0);
+        assert_eq!(pages[0].groups.len(), 2);
+    }
+
+    #[test]
+    fn keeps_wrapped_reference_in_body_and_retains_real_caption() {
+        let p = Page { number: 1, width: 612.0, height: 792.0, groups: vec![vec![
+            fixture_line(52.0, 160.0, 480.0, 9.0, "We report these observations in"),
+            fixture_line(52.0, 172.0, 450.0, 9.0, "Table 8. Further discussion follows."),
+            fixture_line(52.0, 184.0, 390.0, 9.0, "The full derivation can be found in"),
+            fixture_line(52.0, 196.0, 65.0, 9.0, "Appendix B."),
+        ], vec![fixture_line(52.0, 260.0, 300.0, 9.0, "Table 8: Observations by period.")]] };
+        let h = Hyphenation::from_lines(std::iter::empty());
+        let blocks = text_blocks(&p, 9.0, None, &h);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].kind, BlockKind::Paragraph);
+        assert!(blocks[0].text.ends_with("Appendix B."));
+        assert_eq!(blocks[1].kind, BlockKind::Caption);
+    }
+
+    #[test]
+    fn combines_geometric_fragments_into_one_formula_without_swallowing_prose() {
+        let b = |kind, x, y, width, text: &str| Block { kind, page: 1,
+            bounds: Bounds::from_size(x, y, width, 8.0), text: text.into() };
+        let mut blocks = vec![
+            b(BlockKind::Paragraph, 52.0, 95.0, 410.0, "Variance is defined by:"),
+            b(BlockKind::Equation, 142.0, 118.0, 15.0, "√"),
+            b(BlockKind::Paragraph, 157.0, 125.0, 155.0, "𝑝 ˆ 𝐼 (1 − 𝑝 ˆ 𝐼)"),
+            b(BlockKind::Equation, 130.0, 126.0, 14.0, "𝑝 ="),
+            b(BlockKind::Paragraph, 52.0, 148.0, 410.0, "Here the estimates use common weights."),
+            b(BlockKind::Equation, 142.0, 163.0, 60.0, "𝑥 = 15"),
+        ];
+        let p = Page { number: 1, width: 612.0, height: 792.0, groups: vec![] };
+        group_display_fragments(&mut blocks, &page_columns(&p), 9.0);
+        assert_eq!(blocks.len(), 4);
+        assert_eq!(blocks[1].kind, BlockKind::Equation);
+        assert!(blocks[1].bounds.right >= 310.0 && blocks[1].bounds.left <= 130.0);
+        assert_eq!(blocks[3].text, "𝑥 = 15");
+    }
 
     #[test]
     fn restores_a_detached_drop_cap_without_moving_body_lines() {
@@ -1941,7 +2541,7 @@ mod tests {
                 text: text.to_owned(), last_word_right: None, font_heights: Vec::new(), cell_breaks: Vec::new(), words: Vec::new(),
             }).collect()] };
         let hyphenation = Hyphenation::from_lines(std::iter::empty());
-        let blocks = text_blocks(&page, 9.0, &HashSet::new(), None, &hyphenation);
+        let blocks = text_blocks(&page, 9.0, None, &hyphenation);
         assert_eq!(blocks.iter().map(|block| block.text.as_str()).collect::<Vec<_>>(), items);
         assert_eq!(collect_list_groups(&blocks, 9.0), HashMap::from([(0, 2), (3, 5)]));
     }

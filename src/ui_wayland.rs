@@ -1,5 +1,5 @@
 use crate::pdf::BlockKind;
-use crate::reader::{ImageKey, Raster, Reader, TranslateScope, is_translatable};
+use crate::reader::{ImageKey, Raster, Reader, TranslateScope};
 use crate::reading_position::{ReadingPosition, Section};
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
@@ -540,10 +540,8 @@ impl App {
     fn update_text(&self, reader: &Reader, index: usize) {
         if let Some(row) = self.rows.borrow().get(index).and_then(Option::as_ref) {
             let text = reader.displayed_translation(index).map(|(text, _)| text);
-            let translatable = reader.document.as_ref().and_then(|doc| doc.blocks.get(index))
-                .is_some_and(|block| is_translatable(block.kind));
-            row.translation.set_visible(translatable);
-            row.translation.set_text(text.unwrap_or("待翻译"));
+            row.translation.set_visible(text.is_some());
+            row.translation.set_text(text.unwrap_or_default());
         }
     }
 
