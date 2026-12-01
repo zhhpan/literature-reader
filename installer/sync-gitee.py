@@ -29,6 +29,20 @@ class GiteeRequestError(MirrorError):
         self.retryable = retryable
 
 
+def transport_error_types(exc):
+    """Report safe exception types/errno, not token-bearing request URLs."""
+    claims, pending, seen = [], [exc], set()
+    while pending and len(seen) < 10:
+        current = pending.pop(0)
+        if not isinstance(current, BaseException) or id(current) in seen:
+            continue
+        seen.add(id(current))
+        errno = getattr(current, "errno", None)
+        claims.append(type(current).__name__ + (f"[errno={errno}]" if type(errno) is int else ""))
+        pending.extend((current.__cause__, current.__context__, getattr(current, "reason", None), *current.args))
+    return " -> ".join(claims)
+
+
 def version(tag):
     if not re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", tag):
         raise MirrorError(f"not a stable release tag: {tag}")
@@ -115,7 +129,7 @@ class Gitee:
         except requests.RequestException as exc:
             # Exception messages can contain the URL, including the access token.
             raise GiteeRequestError(
-                f"Gitee API {method} {path}: {type(exc).__name__}",
+                f"Gitee API {method} {path}: {transport_error_types(exc)}",
                 isinstance(exc, (requests.Timeout, requests.ConnectionError)),
             ) from None
         if response.status_code not in expected:
@@ -171,7 +185,7 @@ class Gitee:
                 try:
                     with path.open("rb") as handle:
                         self.request("POST", endpoint, (200, 201),
-                                     files={"file": (name, handle)}, timeout=(20, 180))
+                                     files={"file": (name, handle)}, timeout=(90, 180))
                 except GiteeRequestError as exc:
                     if not exc.retryable:
                         raise MirrorError(f"failed to upload {name}: {exc}") from None

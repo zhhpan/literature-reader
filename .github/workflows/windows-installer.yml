@@ -7,6 +7,11 @@ on:
         description: 'Existing GitHub release to mirror to Gitee without rebuilding (e.g. v0.2.1)'
         required: false
         type: string
+      mirror_on_windows:
+        description: 'Use the Windows runner for a mirror-only retry'
+        required: false
+        type: boolean
+        default: false
   push:
     tags: ['v[0-9]+.[0-9]+.[0-9]+']
 
@@ -432,7 +437,7 @@ jobs:
     name: Mirror release to Gitee
     if: ${{ !cancelled() && (needs.publish.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.mirror_tag != '')) }}
     needs: [publish]
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.mirror_on_windows && 'windows-2025' || 'ubuntu-latest' }}
     timeout-minutes: 55
     concurrency:
       group: gitee-release-mirror
@@ -445,6 +450,7 @@ jobs:
           persist-credentials: false
 
       - name: Download existing GitHub release
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           MIRROR_TAG: ${{ inputs.mirror_tag || github.ref_name }}
@@ -456,12 +462,18 @@ jobs:
           gh release download "$MIRROR_TAG" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/lr-assets"
 
       - name: Mirror and verify existing packages
+        shell: bash
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
           MIRROR_TAG: ${{ inputs.mirror_tag || github.ref_name }}
         run: |
-          python3 -m venv "$RUNNER_TEMP/lr-mirror"
-          "$RUNNER_TEMP/lr-mirror/bin/python" -m pip install --quiet requests
-          "$RUNNER_TEMP/lr-mirror/bin/python" installer/sync-gitee.py \
+          python -m venv "$RUNNER_TEMP/lr-mirror"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            py="$RUNNER_TEMP/lr-mirror/Scripts/python.exe"
+          else
+            py="$RUNNER_TEMP/lr-mirror/bin/python"
+          fi
+          "$py" -m pip install --quiet requests
+          "$py" installer/sync-gitee.py \
             --tag "$MIRROR_TAG" --assets "$RUNNER_TEMP/lr-assets" \
             --github-release "$RUNNER_TEMP/lr-release.json" --repo "$GITHUB_REPOSITORY"

@@ -38,6 +38,14 @@ class MirrorTests(unittest.TestCase):
             with self.assertRaises(m.MirrorError):
                 m.prepare_assets(TAG, root, meta, root)
 
+    def test_transport_diagnostics_do_not_expose_exception_text(self):
+        inner = OSError(104, "https://gitee.com/?access_token=secret-value")
+        outer = m.requests.ConnectionError(inner)
+        result = m.transport_error_types(outer)
+        self.assertEqual(result, "ConnectionError -> OSError[errno=104]" if type(inner) is OSError
+                         else f"ConnectionError -> {type(inner).__name__}[errno=104]")
+        self.assertNotIn("secret-value", result)
+
     def test_create_release_with_explicit_commit(self):
         mirror = m.Gitee("owner/project", TAG, "token")
         release = {"id": 42, "tag_name": TAG, "target_commitish": OID}
