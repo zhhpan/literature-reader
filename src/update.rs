@@ -27,12 +27,29 @@ const MAX_RELEASE_JSON: u64 = 1024 * 1024;
 const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
 const FILE_SHARE_READ: u32 = 1;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AssetSource {
+    Gitee,
+    GitHub,
+}
+
+impl AssetSource {
+    fn name(self) -> &'static str {
+        match self { Self::Gitee => "Gitee", Self::GitHub => "GitHub" }
+    }
+}
+
 #[derive(Clone)]
 pub struct Release {
     pub version: String,
     pub size: u64,
     urls: Vec<Url>,
     digest: [u8; 32],
+    source: AssetSource,
+}
+
+impl Release {
+    pub fn source_name(&self) -> &'static str { self.source.name() }
 }
 
 pub struct VerifiedInstaller {
@@ -173,7 +190,7 @@ fn newer_gitee_release(info: ReleaseInfo, current: [u32; 3]) -> Result<Option<Re
     let digest = asset.digest.as_deref().and_then(parse_digest)
         .ok_or_else(|| "Gitee 未提供新版安装包的 SHA-256 校验值。".to_owned())?;
     Ok(Some(Release {
-        version: number.to_owned(), size: asset.size, urls, digest,
+        version: number.to_owned(), size: asset.size, urls, digest, source: AssetSource::Gitee,
     }))
 }
 
@@ -199,7 +216,7 @@ fn latest_manifest() -> Result<Option<ReleaseInfo>, String> {
                         return Err("GitHub 更新清单重定向到了不同版本。".into());
                     }
                     expected_tag = Some(tag.to_owned());
-                } else if !allowed_asset_redirect(&next) {
+                } else if !allowed_asset_redirect(AssetSource::GitHub, &next) {
                     return Err("GitHub 返回了无法确认的更新清单地址。".into());
                 }
                 url = next;
@@ -270,6 +287,7 @@ fn newer_release(info: ReleaseInfo, current: [u32; 3]) -> Result<Option<Release>
         .ok_or_else(|| "GitHub 未提供新版安装包的 SHA-256 校验值。".to_owned())?;
     Ok(Some(Release {
         version: number.to_owned(), size: asset.size, urls: vec![Url::parse(&expected_url).unwrap()], digest,
+        source: AssetSource::GitHub,
     }))
 }
 
@@ -305,30 +323,33 @@ fn asset_name(number: &str) -> String {
     format!("{ASSET_PREFIX}{number}{ASSET_SUFFIX}")
 }
 
-fn asset_response(url: &Url) -> Result<http::Response, String> {
+fn asset_response(source: AssetSource, url: &Url) -> Result<http::Response, String> {
     let mut url = url.clone();
+    let name = source.name();
     for _ in 0..=3 {
-        let response = http::get(&url, false).map_err(|error| format!("无法下载更新：{error}"))?;
+        let response = http::get(&url, false).map_err(|error| format!("无法从 {name} 下载更新：{error}"))?;
         match response.status {
             200 => return Ok(response),
             301 | 302 | 303 | 307 | 308 => {
                 url = response.location.as_deref().and_then(|location| url.join(location).ok())
-                    .filter(allowed_asset_redirect)
-                    .ok_or_else(|| "GitHub 返回了无法确认的安装包下载地址。".to_owned())?;
+                    .filter(|next| allowed_asset_redirect(source, next))
+                    .ok_or_else(|| format!("{name} 返回了无法确认的安装包下载地址。"))?;
             }
-            status => return Err(format!("GitHub 安装包下载返回 HTTP {status}。")),
+            status => return Err(format!("{name} 安装包下载返回 HTTP {status}。")),
         }
     }
-    Err("GitHub 安装包下载重定向次数过多。".into())
+    Err(format!("{name} 安装包下载重定向次数过多。"))
 }
 
-fn allowed_asset_redirect(url: &Url) -> bool {
+fn allowed_asset_redirect(source: AssetSource, url: &Url) -> bool {
     if !safe_download_url(url) {
         return false;
     }
-    match url.host_str() {
-        Some("release-assets.githubusercontent.com") => true,
-        Some("gitee.com" | "file.gitee.com" | "raw.giteeusercontent.com") => true,
+    match (source, url.host_str()) {
+        (AssetSource::GitHub, Some("release-assets.githubusercontent.com")) => true,
+        (AssetSource::Gitee, Some("gitee.com" | "file.gitee.com" | "raw.giteeusercontent.com")) => true,
+        // Gitee Release attachment downloads redirect through /attach_files to this CDN.
+        (AssetSource::Gitee, Some("foruda.gitee.com")) => url.path().starts_with("/attach_file/"),
         _ => false,
     }
 }
@@ -349,7 +370,7 @@ pub fn download(release: &Release, mut progress: impl FnMut(u64, u64)) -> Result
     let started = Instant::now();
     let mut last_report = started;
     for url in &release.urls {
-        let mut response = asset_response(url)?;
+        let mut response = asset_response(release.source, url)?;
         loop {
             if started.elapsed() > Duration::from_secs(15 * 60) {
                 return Err("下载安装包超时。请检查网络后重试。".into());
@@ -525,11 +546,49 @@ mod tests {
 
     #[test]
     fn restricts_download_redirects_to_githubs_release_host() {
-        let allowed = |url| allowed_asset_redirect(&Url::parse(url).unwrap());
+        let allowed = |url| allowed_asset_redirect(AssetSource::GitHub, &Url::parse(url).unwrap());
         assert!(allowed("https://release-assets.githubusercontent.com/a?token=example"));
         assert!(!allowed("https://release-assets.githubusercontent.com.example.com/a"));
         assert!(!allowed("http://release-assets.githubusercontent.com/a"));
         assert!(!allowed("https://name@release-assets.githubusercontent.com/a"));
+    }
+
+    #[test]
+    fn follows_gitee_attachment_redirects_without_loosening_github() {
+        let allowed = |source, url| allowed_asset_redirect(source, &Url::parse(url).unwrap());
+        let attachment = "https://gitee.com/zhhpan/literature-reader/attach_files/3915283/download/LiteratureReader-Setup-0.2.1-x64.exe.part1";
+        let cdn = "https://foruda.gitee.com/attach_file/1796086538094584779/literaturereader-setup-0.2.1-x64.exe.part1?token=example";
+        assert!(allowed(AssetSource::Gitee, attachment));
+        assert!(allowed(AssetSource::Gitee, cdn));
+        assert!(!allowed(AssetSource::GitHub, cdn));
+        assert!(!allowed(AssetSource::Gitee, "https://release-assets.githubusercontent.com/a"));
+        assert!(!allowed(AssetSource::Gitee, "https://foruda.gitee.com.example.org/attach_file/1/a"));
+        assert!(!allowed(AssetSource::Gitee, "https://foruda.gitee.com/profile"));
+        assert!(!allowed(AssetSource::Gitee, "http://foruda.gitee.com/attach_file/1/a"));
+    }
+
+    #[test]
+    #[ignore = "network: download and hash the public Gitee installer without saving or installing it"]
+    fn live_gitee_downloads_and_verifies_the_windows_installer() {
+        let info = latest_gitee_manifest().unwrap().unwrap();
+        let release = newer_gitee_release(info, [0, 2, 0]).unwrap().unwrap();
+        assert_eq!(release.source_name(), "Gitee");
+        let mut bytes = 0u64;
+        let mut buffer = [0; 64 * 1024];
+        let hash = Sha256::new().unwrap();
+        for url in &release.urls {
+            let mut response = asset_response(release.source, url).unwrap();
+            loop {
+                let n = response.read(&mut buffer).unwrap();
+                if n == 0 { break; }
+                bytes += n as u64;
+                assert!(bytes <= release.size);
+                hash.update(&buffer[..n]).unwrap();
+            }
+        }
+        assert_eq!(bytes, release.size);
+        assert_eq!(hash.finish().unwrap(), release.digest);
+        eprintln!("Verified {} bytes over {} Gitee download(s)", bytes, release.urls.len());
     }
 
     #[test]

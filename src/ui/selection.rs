@@ -1,4 +1,4 @@
-use super::{Painter, View, clip_rect, color, contains, rc};
+use super::{Painter, View, clip_rect, color, contains, rc, row_translation};
 use std::ops::Range;
 use windows_sys::Win32::Foundation::{POINT, RECT};
 
@@ -72,6 +72,15 @@ impl Selection {
         let start = if part == first.part { first.byte } else { 0 };
         let end = if part == last.part { last.byte } else { usize::MAX };
         Some(start..end)
+    }
+
+    pub(super) fn source_anchor(&self) -> Option<RECT> {
+        self.lines.iter().rev().filter(|line| !line.part.translated).find_map(|line| {
+            let range = self.byte_range(line.part)?;
+            let (left, right) = selected_extent(&line.line.stops, range)?;
+            let visible = clip_rect(rc(left, line.hit.top, right, line.hit.bottom), line.hit);
+            (visible.left < visible.right).then_some(visible)
+        })
     }
 
     fn hit(&self, point: POINT) -> Option<&VisibleLine> {
@@ -193,16 +202,48 @@ impl View {
         (left..right).contains(&point.x).then(|| self.selected_text()).flatten()
     }
 
+    pub(super) fn selected_source(&self) -> Option<(usize, String)> {
+        let (first, last) = self.selection.range()?;
+        if first.part.translated || last.part.translated {
+            return None;
+        }
+        let document = self.reader.document.as_ref()?;
+        collect_source_selection(first.part.row..=last.part.row, |row| {
+            let part = TextPart { row, translated: false };
+            let block = self.rows.get(row)?.content.original_block(document)?;
+            let text = self.text_for_part(part)?;
+            let range = self.selection.byte_range(part)?;
+            Some((block, text.get(range.start..range.end.min(text.len()))?))
+        })
+    }
+
     fn text_for_part(&self, part: TextPart) -> Option<&str> {
         let document = self.reader.document.as_ref()?;
-        let content = self.rows.get(part.row)?.content;
+        let row = self.rows.get(part.row)?;
         if part.translated {
-            let index = content.translated_block(document)?;
-            self.reader.translations.get(index)?.as_deref()
+            let (index, selected, text, _) =
+                row_translation(&self.reader, document, row.content, self.reading_mode)?;
+            (selected || self.reader.translations[index].is_some()).then_some(text)
         } else {
-            content.original_text(document)
+            row.original_layout.as_ref()?;
+            row.content.original_text(document)
         }
     }
+}
+
+fn collect_source_selection<'a>(
+    rows: impl IntoIterator<Item = usize>, mut source: impl FnMut(usize) -> Option<(usize, &'a str)>,
+) -> Option<(usize, String)> {
+    let mut anchor = None;
+    let mut pieces = Vec::new();
+    for (index, text) in rows.into_iter().filter_map(&mut source) {
+        let text = text.trim();
+        if !text.is_empty() {
+            anchor = Some(index);
+            pieces.push(text);
+        }
+    }
+    Some((anchor?, pieces.join("\n\n")))
 }
 
 fn text_parts(row: usize) -> [TextPart; 2] {
@@ -234,6 +275,14 @@ fn selected_extent(stops: &[(i32, usize)], range: Range<usize>) -> Option<(i32, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translation_uses_only_nonempty_selected_source_spans_and_anchors_at_last_block() {
+        let spans = [Some((4, "  first 页尾")), None, Some((6, " ")), Some((7, "页首 end   "))];
+        assert_eq!(collect_source_selection(0..spans.len(), |row| spans[row]),
+            Some((7, "first 页尾\n\n页首 end".into())));
+        assert_eq!(collect_source_selection(0..1, |_| Some((3, "\t "))), None);
+    }
 
     #[test]
     fn maps_multibyte_selection_and_whole_formula_hits() {

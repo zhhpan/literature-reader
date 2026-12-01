@@ -127,7 +127,7 @@ pub(super) fn anchor_row(
 impl RowKind {
     fn reading_section(self) -> Section {
         match self {
-            Self::Text | Self::Media { .. } | Self::ListSource { .. } => Section::Content,
+            Self::Text | Self::Media { .. } | Self::ListSource { .. } | Self::Contents { .. } => Section::Content,
             Self::ListTranslation { .. } => Section::TranslatedList,
             Self::ReferenceHeading => Section::ReferenceHeading,
             Self::ReferenceSource => Section::Reference,

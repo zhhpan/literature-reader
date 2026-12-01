@@ -75,9 +75,11 @@ enum Action {
     GoTo(usize),
     Previous,
     Next,
-    Bilingual,
+    ReadingMenu,
     Pdf,
+    ShowOriginal(usize),
     TranslateMenu,
+    TranslateSelection,
     Stop,
     Details,
     Update,
@@ -94,11 +96,13 @@ struct CopyTarget {
     rect: RECT,
     index: usize,
     translation: bool,
+    selection: bool,
 }
 
 #[derive(Clone, Copy)]
 enum RowKind {
     Text,
+    Contents { indent: u8, target: Option<usize> },
     Media { caption: Option<usize> },
     ListSource { first: bool },
     ListTranslation { first: bool, last: bool },
@@ -143,6 +147,25 @@ struct LayoutKey {
     width: i32,
     dpi: u32,
     generation: usize,
+    mode: ReadingMode,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum ReadingMode {
+    #[default]
+    Original,
+    Bilingual,
+    Translated,
+}
+
+impl ReadingMode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Original => "原文阅读",
+            Self::Bilingual => "双语对照",
+            Self::Translated => "译文阅读",
+        }
+    }
 }
 
 struct View {
@@ -151,6 +174,7 @@ struct View {
     pending_open: Option<PathBuf>,
     login_link: Option<String>,
     pdf_view: bool,
+    reading_mode: ReadingMode,
     dpi: u32,
     fonts: [HFONT; FONT_COUNT],
     app_icon: HICON,
@@ -167,6 +191,7 @@ struct View {
     copy_targets: Vec<CopyTarget>,
     layout_key: Option<LayoutKey>,
     translation_layout_reset: u64,
+    visible_selection_anchor: Option<usize>,
     rows: Vec<Row>,
     source_rows: Vec<Option<usize>>,
     translation_rows: Vec<Option<usize>>,
@@ -185,6 +210,7 @@ impl View {
             pending_open: None,
             login_link: None,
             pdf_view: false,
+            reading_mode: ReadingMode::default(),
             dpi,
             fonts: make_fonts(dpi),
             app_icon: unsafe { LoadIconW(GetModuleHandleW(null()), APP_ICON_RESOURCE) },
@@ -201,6 +227,7 @@ impl View {
             copy_targets: Vec::new(),
             layout_key: None,
             translation_layout_reset: 0,
+            visible_selection_anchor: None,
             rows: Vec::new(),
             source_rows: Vec::new(),
             translation_rows: Vec::new(),
@@ -236,6 +263,8 @@ impl View {
         self.account_panel = None;
         self.copy_targets.clear();
         self.focused_reference = None;
+        self.reading_mode = ReadingMode::Original;
+        self.visible_selection_anchor = None;
         self.reader.open(path);
     }
 
@@ -292,6 +321,24 @@ impl View {
         self.pdf_view = pdf_view;
         self.clear_text_selection();
         self.mark_reading_position_changed();
+    }
+
+    fn set_reading_mode(&mut self, mode: ReadingMode) {
+        self.switch_pdf_view(false);
+        if self.reading_mode != mode {
+            self.reading_mode = mode;
+            self.clear_text_selection();
+        }
+    }
+
+    fn show_original(&mut self, index: usize) {
+        let Some(block) = self.reader.document.as_ref().and_then(|doc| doc.blocks.get(index)) else {
+            return;
+        };
+        let page = block.page;
+        self.switch_pdf_view(true);
+        self.goto(page);
+        self.scroll(0);
     }
 
     fn jump_to_block(&mut self, block: usize) {
@@ -367,6 +414,9 @@ impl View {
             return ("正在提取 PDF 版面和文字…".into(), ACCENT);
         }
         if let Some(job) = &self.reader.translation {
+            if !job.stopping() && let Some(caption) = self.reader.selection_status() {
+                return (caption, ACCENT);
+            }
             let state = if job.stopping() { "正在停止" } else { "正在翻译" };
             return (format!("{state}  ·  {} / {} 段", job.done, job.total), ACCENT);
         }
@@ -387,6 +437,9 @@ impl View {
         }
         if self.reader.model_save_failed {
             return ("无法保存上次选用的模型。".into(), ERROR);
+        }
+        if let Some(caption) = self.reader.selection_status() {
+            return (caption, ACCENT);
         }
         if let Some(document) = &self.reader.document {
             let translated = self.reader.translated_count;
@@ -513,17 +566,17 @@ impl View {
         let Some(pages) = self.reader.document.as_ref().map(|document| document.pages) else { return };
         let top = self.s(68);
         let bottom = self.s(99);
-        self.button(p, rc(x, top, x + self.s(82), bottom), "双语阅读", Some(Action::Bilingual), !self.pdf_view);
-        self.button(p, rc(x + self.s(88), top, x + self.s(170), bottom), "PDF 原页", Some(Action::Pdf), self.pdf_view);
+        self.button(p, rc(x, top, x + self.s(100), bottom), &format!("{}  ▾", self.reading_mode.label()), Some(Action::ReadingMenu), !self.pdf_view);
+        self.button(p, rc(x + self.s(106), top, x + self.s(188), bottom), "PDF 原页", Some(Action::Pdf), self.pdf_view);
         if self.pdf_view {
             let page = self.reader.page;
-            let navigation = x + self.s(190);
+            let navigation = x + self.s(204);
             self.button(p, rc(navigation, top, navigation + self.s(36), bottom), "‹", (page > 1).then_some(Action::Previous), false);
             self.button(p, rc(navigation + self.s(42), top, navigation + self.s(130), bottom), &format!("{page} / {pages}  ▾"), Some(Action::PageMenu), false);
             self.button(p, rc(navigation + self.s(136), top, navigation + self.s(172), bottom), "›", (page < pages).then_some(Action::Next), false);
         }
         if !self.reader.recent_documents.entries().is_empty() {
-            let left = x + self.s(if self.pdf_view { 376 } else { 190 });
+            let left = x + self.s(if self.pdf_view { 386 } else { 204 });
             self.button(p, rc(left, top, left + self.s(102), bottom), "最近阅读  ▾", Some(Action::RecentMenu), false);
         }
         let right = width - x;
@@ -564,7 +617,7 @@ impl View {
         }
         let update = self.updates.button();
         let update_right = if has_details { details.left - self.s(8) } else { right };
-        let update_bounds = rc(update_right - self.s(136), top + self.s(4), update_right, bottom - self.s(4));
+        let update_bounds = rc(update_right - self.s(162), top + self.s(4), update_right, bottom - self.s(4));
         self.button(p, update_bounds, &update.label, update.enabled.then_some(Action::Update), update.primary);
         let mut status_right = update_bounds.left - self.s(12);
         if self.reader.signed_in && self.reader.document.is_some() {
@@ -710,14 +763,21 @@ impl View {
     }
 
     fn layout_bilingual(&mut self, p: &Painter, width: i32) {
-        let key = LayoutKey { width, dpi: self.dpi, generation: self.reader.generation };
-        let reflow = self.layout_key != Some(key);
+        let key = LayoutKey { width, dpi: self.dpi, generation: self.reader.generation, mode: self.reading_mode };
         let reset = self.translation_layout_reset != self.reader.translation_layout_reset;
-        let changed = self.reader.take_changed_translations();
+        let mut changed = self.reader.take_changed_translations();
+        let reflow = self.layout_key != Some(key);
+        let next_selection = self.reader.visible_selection_translation().map(|(index, _)| index);
+        let selection_changed = self.visible_selection_anchor != next_selection
+            || next_selection.is_some_and(|index| changed.contains(&index));
+        if self.reading_mode == ReadingMode::Original {
+            changed.retain(|index| Some(*index) == self.visible_selection_anchor || Some(*index) == next_selection);
+        }
+        self.visible_selection_anchor = next_selection;
         if !reflow && !reset && changed.is_empty() {
             return;
         }
-        if reset {
+        if reset || selection_changed {
             self.clear_text_selection();
         }
 
@@ -752,27 +812,30 @@ impl View {
             self.bibliography = bibliography;
         } else {
             first_changed = self.rows.len();
-            let mut update = |index: usize| {
-                let row = &mut self.rows[index];
-                let (next, layout) = measure_translation(
-                    p, &self.reader, document, row.content, content_width, self.dpi,
-                );
-                let delta = next - row.translated_height;
-                row.translated_height = next;
-                row.translated_layout = layout;
-                if delta != 0 {
-                    row.height += delta;
+            let mut affected: Vec<_> = if reset {
+                (0..self.rows.len()).collect()
+            } else {
+                let mut indices: Vec<_> = changed.iter().copied().flat_map(|block| {
+                    [self.translation_rows[block], self.source_rows[block]].into_iter().flatten()
+                }).collect();
+                if self.reading_mode == ReadingMode::Bilingual
+                    && changed.iter().any(|&block| document.blocks[block].kind == BlockKind::Reference)
+                    && let Some(index) = self.rows.iter()
+                        .position(|row| matches!(row.content.kind, RowKind::ReferenceTranslationHeading)) {
+                    indices.push(index);
+                }
+                indices
+            };
+            affected.sort_unstable();
+            affected.dedup();
+            for index in affected {
+                let previous = &self.rows[index];
+                let mut next = self.measure_row(p, document, previous.content, content_width);
+                next.y = previous.y;
+                if previous.height != next.height || previous.gap != next.gap {
                     first_changed = first_changed.min(index);
                 }
-            };
-            if reset {
-                for index in self.translation_rows.iter().flatten().copied() {
-                    update(index);
-                }
-            } else {
-                for index in changed.iter().filter_map(|block| self.translation_rows[*block]) {
-                    update(index);
-                }
+                self.rows[index] = next;
             }
         }
 
@@ -805,6 +868,7 @@ impl View {
             RowKind::ReferenceHeading => (17, 10, 0),
             RowKind::ReferenceTranslationHeading => (14, 10, 0),
             RowKind::ReferenceSource | RowKind::ReferenceTranslation => (6, 8, 0),
+            RowKind::Contents { .. } => (4, 4, 1),
             RowKind::Text => match block.kind {
                 BlockKind::Title => (22, 10, 9),
                 BlockKind::Author => (3, 3, 4),
@@ -812,18 +876,24 @@ impl View {
                 _ => (3, 3, 12),
             },
         };
-        let (original_height, original_layout) = content.original_text(document).map_or((0, None), |text| {
+        let show_source = show_original_text(&self.reader, document, content, self.reading_mode);
+        let (original_height, original_layout) =
+            content.original_text(document).filter(|_| show_source).map_or((0, None), |text| {
             let font = content.original_font(document);
             let runs = if content.supports_inline_math(document) {
                 split_inline(text)
             } else {
                 vec![(text, false)]
             };
+            let width = match content.kind {
+                RowKind::Contents { indent, .. } => (width - self.s(52 + 18 * i32::from(indent))).max(1),
+                _ => width,
+            };
             let layout = NativeText::layout(p, runs, font, width, self.dpi);
             (layout.as_ref().map_or(0, NativeText::height).max(self.s(18)), layout)
         });
         let (translated_height, translated_layout) =
-            measure_translation(p, &self.reader, document, content, width, self.dpi);
+            measure_translation(p, &self.reader, document, content, width, self.dpi, self.reading_mode);
         let equation = document.native_equations.get(&content.block)
             .and_then(|text| NativeMath::display(p, text, width, self.dpi));
         let image_height = match content.kind {
@@ -849,11 +919,12 @@ impl View {
             }
             _ => (Vec::new(), 0),
         };
-        let top = self.s(top);
-        let bottom = self.s(bottom);
-        let gap = self.s(gap);
+        let empty = original_height + translated_height + image_height + links_height == 0;
+        let top = if empty { 0 } else { self.s(top) };
+        let bottom = if empty { 0 } else { self.s(bottom) };
+        let gap = if empty { 0 } else { self.s(gap) };
         let caption_gap = if image_height > 0 && original_height > 0 { self.s(12) } else { 0 };
-        let translated_gap = if translated_height > 0 && original_height > 0 { self.s(8) } else { 0 };
+        let translated_gap = translation_gap(original_height, translated_height, self.dpi);
         let height = top + image_height + caption_gap + original_height + links_height
             + translated_gap + translated_height + bottom;
         Row {
@@ -941,13 +1012,21 @@ impl View {
         // separate from mutable UI state while drawing just the visible slice.
         let paint = PaperPaint {
             p, document: &document, body, left: bounds.left, right: bounds.right, y_offset,
-            dpi: self.dpi, hover: self.hover, focused_reference: self.focused_reference,
+            dpi: self.dpi, hover: self.hover, focused_reference: self.focused_reference, mode: self.reading_mode,
         };
         for (index, row) in self.rows.iter().enumerate().skip(first) {
             if y_offset + row.y >= body.bottom {
                 break;
             }
             paint.row(index, row, &mut self.reader, &mut self.hits, &mut self.copy_targets, &mut self.selection);
+        }
+        if self.reader.translation.is_none() && self.reader.can_translate() && !self.text_dragging()
+            && let Some(anchor) = self.selection.source_anchor()
+            && let Some(button) = selection_button_bounds(anchor, body, self.dpi)
+            && self.selected_source().is_some() {
+            self.button(p, button, "翻译", Some(Action::TranslateSelection), true);
+            // Floating controls are drawn above media and must receive the click first.
+            self.hits.rotate_right(1);
         }
     }
 
@@ -992,6 +1071,11 @@ fn paper_contents(document: &Document) -> (Vec<RowContent>, Option<(usize, usize
             .unwrap_or(first)
     });
     let paired_captions: HashSet<_> = document.asset_captions.values().copied().collect();
+    let mut contents_margin: std::collections::HashMap<usize, f32> = std::collections::HashMap::new();
+    for block in document.blocks.iter().filter(|block| block.kind == BlockKind::Contents) {
+        contents_margin.entry(block.page).and_modify(|x| *x = x.min(block.bounds.left))
+            .or_insert(block.bounds.left);
+    }
     let mut rows = Vec::with_capacity(document.blocks.len() + references.len());
     let mut bibliography = None;
     let mut list_end = 0;
@@ -1015,6 +1099,12 @@ fn paper_contents(document: &Document) -> (Vec<RowContent>, Option<(usize, usize
         {
             continue;
         }
+        if block.kind == BlockKind::Contents {
+            let indent = ((block.bounds.left - contents_margin[&block.page]) / 12.0).round().clamp(0.0, 5.0) as u8;
+            let target = contents_target(&document.blocks, index);
+            rows.push(RowContent { block: index, kind: RowKind::Contents { indent, target } });
+            continue;
+        }
         if let Some(&end) = document.list_groups.get(&index) {
             rows.extend((index..end).map(|block| RowContent {
                 block, kind: RowKind::ListSource { first: block == index },
@@ -1036,10 +1126,21 @@ fn paper_contents(document: &Document) -> (Vec<RowContent>, Option<(usize, usize
     (rows, bibliography)
 }
 
+fn contents_target(blocks: &[Block], index: usize) -> Option<usize> {
+    let (title, _) = crate::pdf::contents_entry(&blocks.get(index)?.text)?;
+    let key = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let title = key(title);
+    let mut hits = blocks.iter().enumerate().skip(index + 1).filter(|(_, block)| {
+        matches!(block.kind, BlockKind::Heading | BlockKind::ReferenceHeading) && key(&block.text) == title
+    });
+    let hit = hits.next()?.0;
+    hits.next().is_none().then_some(hit)
+}
+
 impl RowContent {
     fn original_block(self, document: &Document) -> Option<usize> {
         match self.kind {
-            RowKind::Text | RowKind::ListSource { .. } | RowKind::ReferenceSource => Some(self.block),
+            RowKind::Text | RowKind::ListSource { .. } | RowKind::ReferenceSource | RowKind::Contents { .. } => Some(self.block),
             RowKind::Media { caption } => caption,
             RowKind::ReferenceHeading if document.blocks[self.block].kind == BlockKind::ReferenceHeading => {
                 Some(self.block)
@@ -1049,6 +1150,9 @@ impl RowContent {
     }
 
     fn original_text(self, document: &Document) -> Option<&str> {
+        if matches!(self.kind, RowKind::Contents { .. }) {
+            return crate::pdf::contents_entry(&document.blocks[self.block].text).map(|(title, _)| title);
+        }
         self.original_block(document).map(|index| {
             document.native_inline.get(&index).unwrap_or(&document.blocks[index].text).as_str()
         })
@@ -1101,14 +1205,55 @@ impl RowContent {
 
 }
 
+fn selection_button_bounds(anchor: RECT, body: RECT, dpi: u32) -> Option<RECT> {
+    let (width, height, gap, inset) = (scale(64, dpi), scale(30, dpi), scale(5, dpi), scale(6, dpi));
+    let x_max = body.right - inset - width;
+    let y_max = body.bottom - inset - height;
+    if x_max < body.left + inset || y_max < body.top + inset {
+        return None;
+    }
+    let x = (anchor.right - width / 2).clamp(body.left + inset, x_max);
+    let below = anchor.bottom + gap;
+    let above = anchor.top - gap - height;
+    let y = if below <= y_max { below } else if above >= body.top + inset { above } else { return None };
+    Some(rc(x, y, x + width, y + height))
+}
+
+fn translation_gap(original: i32, translated: i32, dpi: u32) -> i32 {
+    if original > 0 && translated > 0 { scale(8, dpi) } else { 0 }
+}
+
+fn show_original_text(reader: &Reader, document: &Document, content: RowContent, mode: ReadingMode) -> bool {
+    if matches!(content.kind, RowKind::ReferenceTranslationHeading) {
+        return mode == ReadingMode::Bilingual && reader.translations.iter().enumerate()
+            .any(|(i, text)| text.is_some() && document.blocks[i].kind == BlockKind::Reference);
+    }
+    mode != ReadingMode::Translated || !content.original_block(document)
+        .is_some_and(|index| reader.displayed_translation(index).is_some())
+}
+
+fn row_translation<'a>(
+    reader: &'a Reader, document: &Document, content: RowContent, mode: ReadingMode,
+) -> Option<(usize, bool, &'a str, &'a [std::ops::Range<usize>])> {
+    if let Some((index, translation)) = reader.visible_selection_translation()
+        && content.original_block(document) == Some(index)
+        && mode != ReadingMode::Translated {
+        return Some((index, true, &translation.text, &translation.formulas));
+    }
+    if mode == ReadingMode::Original {
+        return None;
+    }
+    let block = content.translated_block(document)?;
+    let (text, ranges) = reader.displayed_translation(block)?;
+    Some((block, false, text, ranges))
+}
+
 fn measure_translation(
     p: &Painter, reader: &Reader, document: &Document, content: RowContent, width: i32, dpi: u32,
+    mode: ReadingMode,
 ) -> (i32, Option<NativeText>) {
-    let Some(block) = content.translated_block(document) else {
-        return (0, None);
-    };
     let minimum = scale(20, dpi);
-    let Some((text, ranges)) = reader.displayed_translation(block) else {
+    let Some((_, _, text, ranges)) = row_translation(reader, document, content, mode) else {
         return (0, None);
     };
     let font = content.translation_font(document);
@@ -1126,6 +1271,7 @@ struct PaperPaint<'a> {
     dpi: u32,
     hover: Option<Action>,
     focused_reference: Option<usize>,
+    mode: ReadingMode,
 }
 
 impl PaperPaint<'_> {
@@ -1160,6 +1306,18 @@ impl PaperPaint<'_> {
                     self.p.wrapped_text_aligned(label, SMALL, MUTED, bounds, DT_CENTER);
                 }
             }
+            let target = clip_rect(bounds, self.body);
+            if target.bottom > target.top {
+                let action = Action::ShowOriginal(content.block);
+                if self.hover == Some(action) {
+                    let label = rc(self.right - s(83), target.top + s(6), self.right - s(6), target.top + s(30));
+                    if label.bottom <= target.bottom {
+                        self.p.round(label, s(5), WHITE, LINE);
+                        self.p.line_text("查看原页", SMALL, ACCENT_DARK, label, DT_CENTER);
+                    }
+                }
+                hits.push(Hit { rect: target, action });
+            }
             text_top += row.image_height;
             if row.original_height > 0 {
                 text_top += s(12);
@@ -1171,19 +1329,34 @@ impl PaperPaint<'_> {
             let highlight = rc(self.left - s(8), y, self.right + s(8), y + row.height);
             self.p.round(highlight, s(5), TINT, TINT);
         }
-        if matches!(content.kind, RowKind::ReferenceTranslationHeading) {
+        if row.original_height > 0 && matches!(content.kind, RowKind::ReferenceTranslationHeading) {
             self.p.fill(rc(self.left, y + s(4), self.right, y + s(5)), LINE);
         }
 
         let alignment = content.alignment(self.document);
         if let Some(layout) = &row.original_layout {
             let ink = if block.kind == BlockKind::Author { MUTED } else { TEXT };
-            let bounds = rc(self.left, text_top, self.right, text_top + row.original_height + 2);
+            let mut bounds = rc(self.left, text_top, self.right, text_top + row.original_height + 2);
+            if let RowKind::Contents { indent, target } = content.kind {
+                bounds.left += s(18 * i32::from(indent));
+                bounds.right = (bounds.right - s(52)).max(bounds.left + 1);
+                if let Some((_, locator)) = crate::pdf::contents_entry(&block.text) {
+                    let badge = rc(self.right - s(46), text_top, self.right, text_top + s(22));
+                    let ink = if let Some(target) = target {
+                        let action = Action::JumpCitation(target);
+                        let visible = clip_rect(badge, self.body);
+                        if visible.bottom > visible.top { hits.push(Hit { rect: visible, action }); }
+                        if self.hover == Some(action) { self.p.round(badge, s(4), TINT, LINE); }
+                        ACCENT_DARK
+                    } else { MUTED };
+                    self.p.line_text(locator, SMALL, ink, badge, DT_RIGHT);
+                }
+            }
             selection.draw_lines(self.p, TextPart { row: index, translated: false },
                 layout.selection_lines(bounds, alignment, self.body), self.body);
             layout.draw(self.p, bounds, alignment, ink);
             if let Some(index) = content.original_block(self.document) {
-                copy.push(CopyTarget { rect: clip_rect(bounds, self.body), index, translation: false });
+                copy.push(CopyTarget { rect: clip_rect(bounds, self.body), index, translation: false, selection: false });
             }
         }
 
@@ -1205,19 +1378,29 @@ impl PaperPaint<'_> {
             hits.push(Hit { rect: visible, action: link.action });
         }
 
-        if row.translated_height > 0 && let Some(block_index) = content.translated_block(self.document) {
-            let y = links_top + row.links_height + if row.original_height > 0 { s(8) } else { 0 };
+        if row.translated_height > 0
+            && let Some((block_index, is_selection, _, _)) = row_translation(reader, self.document, content, self.mode) {
+            let y = links_top + row.links_height + translation_gap(row.original_height, row.translated_height, self.dpi);
             let bounds = rc(self.left, y, self.right, y + row.translated_height + 2);
             if let Some(layout) = &row.translated_layout {
                 let section_title = matches!(block.kind, BlockKind::Title | BlockKind::Heading);
                 let ink = if section_title { ACCENT_DARK } else { TEXT };
-                if matches!(content.kind, RowKind::Text | RowKind::ListTranslation { .. }) && !section_title {
+                if is_selection {
+                    let highlight = clip_rect(rc(self.left - s(9), y - s(2), self.right + s(9), bounds.bottom + s(2)), self.body);
+                    self.p.fill(highlight, TINT);
+                    self.p.fill(clip_rect(rc(self.left - s(9), y, self.left - s(7), bounds.bottom), self.body), ACCENT);
+                } else if matches!(content.kind, RowKind::Text | RowKind::ListTranslation { .. }) && !section_title {
                     self.p.fill(rc(self.left - s(9), y + s(2), self.left - s(7), bounds.bottom - s(1)), LINE);
                 }
-                if reader.translations[block_index].is_some() {
+                let copyable = if is_selection {
+                    reader.selection_translation.as_ref().is_some_and(|(index, _)| *index == block_index)
+                } else {
+                    reader.translations[block_index].is_some()
+                };
+                if copyable {
                     selection.draw_lines(self.p, TextPart { row: index, translated: true },
                         layout.selection_lines(bounds, alignment, self.body), self.body);
-                    copy.push(CopyTarget { rect: clip_rect(bounds, self.body), index: block_index, translation: true });
+                    copy.push(CopyTarget { rect: clip_rect(bounds, self.body), index: block_index, translation: true, selection: is_selection });
                 }
                 layout.draw(self.p, bounds, alignment, ink);
             }
@@ -1396,6 +1579,36 @@ mod tests {
     use crate::reading_position::{ReadingPosition, Section};
 
     #[test]
+    fn contents_navigates_to_unique_heading_not_printed_page_number() {
+        use BlockKind::*;
+        let make = |kind, page, text: &str| Block {
+            kind, page, text: text.into(), bounds: Bounds::from_size(55.0, 90.0, 400.0, 11.0),
+        };
+        let mut blocks = vec![
+            make(Contents, 2, "The method ...... 5"),
+            make(Paragraph, 3, "The method"),
+            make(Heading, 7, "The method"),
+        ];
+        assert_eq!(contents_target(&blocks, 0), Some(2));
+        blocks.push(make(Heading, 9, "The method"));
+        assert_eq!(contents_target(&blocks, 0), None);
+    }
+
+    #[test]
+    fn selection_button_stays_inside_viewport_and_flips_above_near_bottom() {
+        let body = rc(0, 108, 480, 620);
+        let near_right = rc(414, 186, 474, 208);
+        let below = selection_button_bounds(near_right, body, 96).unwrap();
+        assert_eq!(below.top, 213);
+        assert!(below.right <= body.right - 6);
+        let near_bottom = rc(40, 600, 71, 617);
+        let above = selection_button_bounds(near_bottom, body, 96).unwrap();
+        assert_eq!(above.bottom, 595);
+        assert!(above.left >= 6);
+        assert!(selection_button_bounds(near_right, rc(0, 186, 60, 215), 96).is_none());
+    }
+
+    #[test]
     fn paper_rows_group_lists_and_bind_assets_and_references() {
         use BlockKind::*;
         let kinds = [
@@ -1432,6 +1645,23 @@ mod tests {
         assert_eq!(rows[12].translated_block(&document), None);
         assert_eq!(rows[14].translated_block(&document), Some(11));
         assert_eq!(rows[15].translated_block(&document), Some(12));
+
+        let mut reader = Reader::new_headless(false);
+        reader.translations = vec![None; document.blocks.len()];
+        let row = rows[2];
+        let untranslated = rows[0];
+        let model_result = crate::translation::TranslatedText {
+            text: "只翻了选区".into(), formulas: Vec::new(),
+        };
+        reader.selection_translation = Some((2, model_result));
+        assert_eq!(row_translation(&reader, &document, row, ReadingMode::Original)
+            .map(|(_, selected, text, _)| (selected, text)), Some((true, "只翻了选区")));
+        assert!(row_translation(&reader, &document, untranslated, ReadingMode::Original).is_none());
+        assert!(row_translation(&reader, &document, row, ReadingMode::Translated).is_none());
+        assert!(show_original_text(&reader, &document, row, ReadingMode::Translated));
+        assert!(reader.translations[2].is_none(), "selection must not replace cached full translation");
+        assert!(reader.clear_selection_translation());
+        assert!(row_translation(&reader, &document, row, ReadingMode::Original).is_none());
 
         let saved_reference = ReadingPosition::Bilingual {
             block: 8, page: 1, left: 0.0, top: 7.0, section: Section::TranslatedReference,

@@ -9,6 +9,7 @@ pub enum BlockKind {
     Title,
     Author,
     Heading,
+    Contents,
     Paragraph,
     Equation,
     Caption,
@@ -27,15 +28,15 @@ pub struct Bounds {
 }
 
 impl Bounds {
-    fn from_size(left: f32, top: f32, width: f32, height: f32) -> Self {
+    pub(crate) fn from_size(left: f32, top: f32, width: f32, height: f32) -> Self {
         Self { left, top, right: left + width, bottom: top + height }
     }
 
-    fn width(self) -> f32 {
+    pub(crate) fn width(self) -> f32 {
         self.right - self.left
     }
 
-    fn height(self) -> f32 {
+    pub(crate) fn height(self) -> f32 {
         self.bottom - self.top
     }
 
@@ -83,25 +84,25 @@ pub struct Document {
     pub notices: Vec<String>,
 }
 
-struct Page {
-    number: usize,
-    width: f32,
-    height: f32,
-    groups: Vec<Vec<Line>>,
+pub(crate) struct Page {
+    pub(crate) number: usize,
+    pub(crate) width: f32,
+    pub(crate) height: f32,
+    pub(crate) groups: Vec<Vec<Line>>,
 }
 
-struct Line {
-    bounds: Bounds,
-    text: String,
-    last_word_right: Option<f32>,
-    font_heights: Vec<f32>,
-    cell_breaks: Vec<f32>,
-    words: Vec<Word>,
+pub(crate) struct Line {
+    pub(crate) bounds: Bounds,
+    pub(crate) text: String,
+    pub(crate) last_word_right: Option<f32>,
+    pub(crate) font_heights: Vec<f32>,
+    pub(crate) cell_breaks: Vec<f32>,
+    pub(crate) words: Vec<Word>,
 }
 
-struct Word {
-    bounds: Bounds,
-    text: Range<usize>,
+pub(crate) struct Word {
+    pub(crate) bounds: Bounds,
+    pub(crate) text: Range<usize>,
 }
 
 impl Line {
@@ -117,13 +118,30 @@ pub fn extract(path: &Path) -> Result<Document, String> {
         let result = run(command("pdftotext").args(["-enc", "UTF-8", "-tsv"]).arg(&path).arg("-"));
         (result, images.join().unwrap_or_else(|_| Err("读取图片位置失败".into())))
     });
-    let mut pages = parse_layout(&layout?)?;
+    let pages = parse_layout(&layout?)?;
     let mut notices = Vec::new();
-    let images = images.unwrap_or_else(|error| {
+    let (images, bold_lines) = images.unwrap_or_else(|error| {
         notices.push(format!("图片位置读取失败，仍可查看原始页面。{error}"));
-        HashMap::new()
+        (HashMap::new(), HashMap::new())
     });
+    analyze(&path, pages, images, HashMap::new(), notices, metadata_title(&path), bold_lines)
+}
+
+/// Builds the reader document from a backend-neutral page layout. Both the
+/// Poppler and pdfium backends feed this function, so block heuristics only
+/// exist once.
+pub(crate) fn analyze(
+    path: &Path,
+    mut pages: Vec<Page>,
+    images: HashMap<usize, Vec<Bounds>>,
+    vector_images: HashMap<usize, Vec<Bounds>>,
+    mut notices: Vec<String>,
+    title_hint: Option<String>,
+    bold_lines: HashMap<usize, Vec<BoldLine>>,
+) -> Result<Document, String> {
     let size = body_size(&pages);
+    let running_images = running_image_margins(&pages, &images);
+    let mut continued_tables = take_continued_tables(&mut pages, size);
     remove_running_margins(&mut pages, size);
     let columns: Vec<_> = pages.iter().map(page_columns).collect();
     let stacked_displays: Vec<_> = pages.iter_mut().zip(&columns)
@@ -134,7 +152,8 @@ pub fn extract(path: &Path) -> Result<Document, String> {
         .unwrap_or(&pages[0]);
     let title_group = find_title(main_page, size);
     let title = title_group.map(|group| join_lines(&main_page.groups[group], None))
-        .or_else(|| metadata_title(&path))
+        .or(title_hint)
+        .or_else(|| metadata_title(path))
         .unwrap_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().into_owned());
 
     let mut blocks = Vec::new();
@@ -159,11 +178,18 @@ pub fn extract(path: &Path) -> Result<Document, String> {
             &mut page_blocks,
             page_columns,
             images.get(&page.number),
+            vector_images.get(&page.number),
+            running_images.get(&page.number),
+            continued_tables.remove(&page.number).unwrap_or_default(),
         );
         if !assets.is_empty() {
             assets_by_page.insert(page.number, assets);
         }
-        for mut block in order_page(page, page_blocks, page_columns) {
+        let mut ordered = order_page(page, page_blocks, page_columns);
+        if let Some(bold) = bold_lines.get(&page.number) {
+            restore_emphasized_headings(&mut ordered, bold);
+        }
+        for mut block in ordered {
             if block.kind == BlockKind::Heading && is_reference_heading(&block.text) {
                 references = true;
                 block.kind = BlockKind::ReferenceHeading;
@@ -182,7 +208,8 @@ pub fn extract(path: &Path) -> Result<Document, String> {
     }
     let blocks = merge_reference_fragments(blocks, &columns);
     let mut paragraph_continuations = HashMap::new();
-    let (blocks, native_inline) = merge_paragraph_fragments(blocks, &pages, &columns, size, &hyphenation, &mut paragraph_continuations);
+    let (mut blocks, native_inline) = merge_paragraph_fragments(blocks, &pages, &columns, size, &hyphenation, &mut paragraph_continuations);
+    mark_contents(&mut blocks);
     let asset_captions = link_asset_captions(&blocks, &assets_by_page);
     let list_groups = collect_list_groups(&blocks, size);
     let mut native_equations = HashMap::new();
@@ -607,6 +634,172 @@ fn wrapped_affiliation(previous: &Line, line: &Line, next: &Line, body: f32) -> 
             || (line.bounds.center() - previous.bounds.center()).abs() <= body * 0.7)
         && ((line.bounds.left - next.bounds.left).abs() <= body
             || (line.bounds.center() - next.bounds.center()).abs() <= body)
+}
+
+fn running_image_margins(
+    pages: &[Page], images: &HashMap<usize, Vec<Bounds>>,
+) -> HashMap<usize, Vec<Bounds>> {
+    let candidates: Vec<_> = pages.iter().flat_map(|page| {
+        images.get(&page.number).into_iter().flatten().filter_map(move |&bounds| {
+            if bounds.height() > page.height * 0.08 || bounds.width() > page.width * 0.56 {
+                return None;
+            }
+            let top = bounds.bottom <= page.height * 0.095;
+            if !top && bounds.top < page.height * 0.905 { return None; }
+            let isolated = page.groups.iter().flatten().all(|line| {
+                let line = line.bounds;
+                top && line.top >= bounds.bottom + 7.0 || !top && line.bottom <= bounds.top - 7.0
+            });
+            if !isolated { return None; }
+            Some((page.number, top, bounds, [
+                bounds.left / page.width, bounds.right / page.width,
+                bounds.top / page.height, bounds.bottom / page.height,
+            ]))
+        })
+    }).collect();
+    let mut result: HashMap<usize, Vec<Bounds>> = HashMap::new();
+    for (number, top, bounds, normalized) in &candidates {
+        let mut supporting = std::collections::HashSet::new();
+        for (other, other_top, _, signature) in &candidates {
+            if number != other && top == other_top
+                && normalized.iter().zip(signature).all(|(a, b)| (a - b).abs() < 0.004) {
+                supporting.insert(*other);
+            }
+        }
+        if supporting.len() >= 2 { result.entry(*number).or_default().push(*bounds); }
+    }
+    result
+}
+
+#[derive(Clone)]
+struct RepeatedTable {
+    header: Vec<String>,
+    starts: Vec<f32>,
+    cells: Bounds,
+    region: Bounds,
+}
+
+fn table_fragments(page: &Page, body: f32) -> Vec<RepeatedTable> {
+    let mut lines: Vec<_> = page.groups.iter().flatten().filter(|line| {
+        line.bounds.top >= page.height * 0.07 && line.bounds.bottom <= page.height * 0.94
+    }).collect();
+    lines.sort_by(|a, b| a.bounds.top.total_cmp(&b.bounds.top).then(a.bounds.left.total_cmp(&b.bounds.left)));
+    let mut rows: Vec<Vec<&Line>> = Vec::new();
+    for line in lines {
+        if let Some(row) = rows.last_mut().filter(|row| (row[0].bounds.top - line.bounds.top).abs() <= 3.0) {
+            row.push(line);
+        } else {
+            rows.push(vec![line]);
+        }
+    }
+    for row in &mut rows { row.sort_by(|a,b| a.bounds.left.total_cmp(&b.bounds.left)); }
+    let mut result = Vec::new();
+    for (index, header) in rows.iter().enumerate() {
+        // Poppler can emit table cells as separate text groups. Recognize a
+        // compact header and corroborate it across a physical page boundary.
+        if !(2..=5).contains(&header.len()) || header.iter().any(|line| {
+            line.text.split_whitespace().count() > 6 || line.text.ends_with(['.', '!','?'])
+                || line.text.chars().filter(|c| c.is_alphabetic()).count() < 2
+        }) || !header.windows(2).all(|pair| pair[1].bounds.left - pair[0].bounds.right >= 12.0) {
+            continue;
+        }
+        let starts: Vec<_> = header.iter().map(|line| line.bounds.left).collect();
+        let mut bounds = header.iter().skip(1).fold(header[0].bounds, |b, line| b.union(line.bounds));
+        let mut grid_rows = 0;
+        let mut last_grid_bottom = bounds.bottom;
+        let mut last_bounds = bounds;
+        for row in rows.iter().skip(index + 1) {
+            let gap = row[0].bounds.top - bounds.bottom;
+            if gap > body * 1.55 { break; }
+            let cell = |line: &Line| starts.iter().enumerate().find(|(_, x)| (**x - line.bounds.left).abs() <= 2.5)
+                .and_then(|(i, _)| (i + 1 == starts.len() || line.bounds.right <= starts[i + 1] - 3.0).then_some(i));
+            if row.iter().any(|line| cell(line).is_none()) { break; }
+            if row.len() == starts.len() && row.iter().enumerate().all(|(i, line)| cell(line) == Some(i)) {
+                grid_rows += 1;
+                last_grid_bottom = row.iter().map(|line| line.bounds.bottom).max_by(f32::total_cmp).unwrap();
+            } else if grid_rows == 0 || row[0].bounds.top - last_grid_bottom > body * 2.25
+                || row.iter().any(|line| cell(line) == Some(0) && line.bounds.width() > (starts[1] - starts[0]) * 0.95) {
+                break;
+            }
+            bounds = row.iter().fold(bounds, |b,line| b.union(line.bounds));
+            last_bounds = bounds;
+        }
+        if grid_rows < 3 { continue; }
+        let header: Vec<_> = header.iter().map(|line| line.text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()).collect();
+        let cells = last_bounds;
+        let region = Bounds {
+            left: (cells.left - 6.0).max(0.0), top: (cells.top - 7.0).max(0.0),
+            right: (cells.right + 8.0).min(page.width), bottom: (cells.bottom + 8.0).min(page.height),
+        };
+        result.push(RepeatedTable { header, starts, cells, region });
+    }
+    result
+}
+
+fn take_continued_tables(pages: &mut [Page], size: f32) -> HashMap<usize, Vec<Asset>> {
+    let fragments: Vec<_> = pages.iter().map(|page| table_fragments(page, size.max(10.0))).collect();
+    let mut chosen: HashMap<usize, Vec<RepeatedTable>> = HashMap::new();
+    for index in 1..pages.len() {
+        let (first, second) = (&pages[index - 1], &pages[index]);
+        if second.number != first.number + 1 { continue; }
+        for before in &fragments[index - 1] {
+            for after in &fragments[index] {
+                if before.cells.bottom < first.height * 0.77 || after.cells.top > second.height * 0.24
+                    || before.header != after.header || before.starts.len() != after.starts.len()
+                    || !before.starts.iter().zip(&after.starts).all(|(a,b)| {
+                        (a / first.width - b / second.width).abs() < 0.015
+                    }) { continue; }
+                for (number, fragment) in [(first.number, before), (second.number, after)] {
+                    let entries = chosen.entry(number).or_default();
+                    if !entries.iter().any(|other| contains_bounds(other.cells, fragment.cells)) {
+                        entries.push(fragment.clone());
+                    }
+                }
+            }
+        }
+    }
+    let mut assets = HashMap::new();
+    for page in pages {
+        let Some(fragments) = chosen.remove(&page.number) else { continue; };
+        for group in &mut page.groups {
+            group.retain(|line| !fragments.iter().any(|fragment| contains_bounds(fragment.cells, line.bounds)));
+        }
+        page.groups.retain(|group| !group.is_empty());
+        assets.insert(page.number, fragments.into_iter().map(|fragment| Asset {
+            kind: BlockKind::Table, bounds: fragment.region, caption: None,
+        }).collect());
+    }
+    assets
+}
+
+pub(crate) fn contents_entry(text: &str) -> Option<(&str, &str)> {
+    let text = text.trim();
+    if text.contains('\n') { return None; }
+    let locator = text.rsplit(|c: char| c.is_whitespace() || matches!(c, '.' | '…' | '·')).next()?;
+    if locator.len() > 6 || locator.is_empty() || !locator.bytes().all(|c| c.is_ascii_digit())
+        && !locator.bytes().all(|c| matches!(c.to_ascii_lowercase(), b'i' | b'v' | b'x' | b'l' | b'c' | b'd' | b'm')) {
+        return None;
+    }
+    let leader = |c: char| matches!(c, '.' | '…' | '·');
+    let before = text.strip_suffix(locator)?.trim_end();
+    let title = before.trim_end_matches(|c: char| leader(c) || c.is_whitespace());
+    let dots = before[title.len()..].chars().map(|c| match c { '…' => 3, '.' | '·' => 1, _ => 0 }).sum::<usize>();
+    (dots >= 3 && title.chars().any(char::is_alphabetic)).then_some((title, locator))
+}
+
+fn mark_contents(blocks: &mut [Block]) {
+    let heading = |s: &str| matches!(s.trim().to_ascii_lowercase().as_str(), "table of contents" | "contents" | "目录" | "目 录");
+    for start in 0..blocks.len() {
+        if !matches!(blocks[start].kind, BlockKind::Heading | BlockKind::Paragraph)
+            || !heading(&blocks[start].text) { continue; }
+        let end = start + 1 + blocks[start+1..].iter().take_while(|block| {
+            matches!(block.kind, BlockKind::Heading | BlockKind::Paragraph) && contents_entry(&block.text).is_some()
+        }).count();
+        // Require an explicit contents heading and a run of entries, not just dots in ordinary prose.
+        if end >= start + 3 {
+            for block in &mut blocks[start+1..end] { block.kind = BlockKind::Contents; }
+        }
+    }
 }
 
 fn normalized_margin(text: &str) -> String {
@@ -1869,17 +2062,29 @@ fn order_page(page: &Page, mut blocks: Vec<Block>, columns: &PageColumns) -> Vec
     ordered
 }
 
-fn raster_layout(path: &Path) -> Result<HashMap<usize, Vec<Bounds>>, String> {
+pub(crate) struct BoldLine {
+    bounds: Bounds,
+    text: String,
+}
+
+type VisualLayout = (HashMap<usize, Vec<Bounds>>, HashMap<usize, Vec<BoldLine>>);
+
+fn raster_layout(path: &Path) -> Result<VisualLayout, String> {
     let listed = run(command("pdfimages").arg("-list").arg(path))?;
-    if !String::from_utf8_lossy(&listed).lines().skip(2).any(|line| !line.trim().is_empty()) {
-        return Ok(HashMap::new());
-    }
-    let temporary = tempfile::tempdir().map_err(|error| format!("无法创建图片临时目录：{error}"))?;
-    let output = run(command("pdftohtml").args(["-q", "-xml", "-stdout", "-zoom", "1", "-noroundcoord"])
-        .arg(path).arg(temporary.path().join("image")))?;
+    let has_rasters = String::from_utf8_lossy(&listed).lines().skip(2).any(|line| !line.trim().is_empty());
+    let temporary = tempfile::tempdir().map_err(|error| format!("Could not create a temporary PDF directory: {error}"))?;
+    let mut cmd = command("pdftohtml");
+    cmd.args(["-q", "-xml", "-stdout", "-zoom", "1", "-noroundcoord"]);
+    if !has_rasters { cmd.arg("-i"); }
+    let output = run(cmd.arg(path).arg(temporary.path().join("image")))?;
+    Ok(parse_visual_layout(&output))
+}
+
+fn parse_visual_layout(output: &[u8]) -> VisualLayout {
     let mut result: HashMap<usize, Vec<Bounds>> = HashMap::new();
+    let mut bold: HashMap<usize, Vec<BoldLine>> = HashMap::new();
     let mut page = None;
-    for line in String::from_utf8_lossy(&output).lines().map(str::trim_start) {
+    for line in String::from_utf8_lossy(output).lines().map(str::trim_start) {
         if let Some(element) = line.strip_prefix("<page ") {
             page = xml_attr(element, "number").and_then(|number| number.parse().ok());
         } else if let (Some(page), Some(element)) = (page, line.strip_prefix("<image ")) {
@@ -1887,9 +2092,47 @@ fn raster_layout(path: &Path) -> Result<HashMap<usize, Vec<Bounds>>, String> {
             if let Some(bounds) = positive_bounds(attrs) {
                 result.entry(page).or_default().push(bounds);
             }
+        } else if let (Some(page), Some(element)) = (page, line.strip_prefix("<text ")) {
+            let Some((geometry, content)) = element.split_once('>') else { continue; };
+            let attrs = ["left", "top", "width", "height"].map(|name| xml_attr(geometry, name).unwrap_or_default());
+            let text = content.strip_suffix("</text>").map(str::trim)
+                .and_then(|content| content.strip_prefix("<b>"))
+                .and_then(|content| content.strip_suffix("</b>"))
+                .filter(|text| !text.contains(['<', '>']) && !text.trim().is_empty());
+            if let (Some(bounds), Some(text)) = (positive_bounds(attrs), text) {
+                bold.entry(page).or_default().push(BoldLine { bounds, text: text.trim().to_owned() });
+            }
         }
     }
-    Ok(result)
+    (result, bold)
+}
+
+fn restore_emphasized_headings(blocks: &mut [Block], bold: &[BoldLine]) {
+    for i in 0..blocks.len().saturating_sub(1) {
+        let block = &blocks[i];
+        let next = &blocks[i + 1];
+        let text = block.text.trim();
+        // Require a whole standalone bold line followed by separated prose at
+        // the same margin. Bold fragments within a paragraph are not headings.
+        if block.kind != BlockKind::Paragraph || next.kind != BlockKind::Paragraph
+            || !text.starts_with(|ch: char| ch.is_uppercase() || is_cjk(ch))
+            || text.contains(['.', ',', ':', ';', '?', '!', '=', '@'])
+            || text.split_whitespace().count() > 9 || text.chars().count() > 75
+            || (block.bounds.left - next.bounds.left).abs() > 3.0
+            || next.text.split_whitespace().count() < 5
+        { continue; }
+        if bold.iter().any(|line| {
+            let h = line.bounds.height();
+            let gap = next.bounds.top - block.bounds.bottom;
+            line.text.split_whitespace().eq(text.split_whitespace())
+                && (line.bounds.left - block.bounds.left).abs() <= 3.0
+                && (line.bounds.top - block.bounds.top).abs() <= 3.0
+                && (h - block.bounds.height()).abs() <= 2.0
+                && (h * 0.67..=h * 2.0).contains(&gap)
+        }) {
+            blocks[i].kind = BlockKind::Heading;
+        }
+    }
 }
 
 // Poppler emits the numeric attributes before the image path, one element per line.
@@ -1910,25 +2153,34 @@ fn add_assets(
     blocks: &mut Vec<Block>,
     columns: &PageColumns,
     images: Option<&Vec<Bounds>>,
+    vectors: Option<&Vec<Bounds>>,
+    running_images: Option<&Vec<Bounds>>,
+    mut assets: Vec<Asset>,
 ) -> Vec<Asset> {
     join_detached_caption_titles(blocks);
-    let mut rasters: Vec<Bounds> = Vec::new();
-    for &bounds in images.into_iter().flatten() {
-        if bounds.width() < 35.0 || bounds.height() < 22.0
-            || bounds.width() * bounds.height() > page.width * page.height * 0.82
-        {
-            continue;
+    let mut rasters: Vec<(Bounds, bool)> = Vec::new();
+    for (list, caption_only) in [(images, false), (vectors, true)] {
+        for &bounds in list.into_iter().flatten() {
+            if running_images.is_some_and(|excluded| excluded.iter().any(|&margin| contains_bounds(margin, bounds)))
+                || bounds.width() < 35.0 || bounds.height() < 22.0
+                || bounds.width() * bounds.height() > page.width * page.height * 0.82
+            {
+                continue;
+            }
+            let duplicate = rasters.iter().any(|(other, _)| (other.left - bounds.left).abs() < 1.0
+                && (other.top - bounds.top).abs() < 1.0 && (other.right - bounds.right).abs() < 1.0
+                && (other.bottom - bounds.bottom).abs() < 1.0);
+            if !duplicate {
+                rasters.push((bounds, caption_only));
+            }
         }
-        let duplicate = rasters.iter().any(|other| (other.left - bounds.left).abs() < 1.0
-            && (other.top - bounds.top).abs() < 1.0 && (other.right - bounds.right).abs() < 1.0
-            && (other.bottom - bounds.bottom).abs() < 1.0);
-        if !duplicate { rasters.push(bounds); }
     }
 
     let mut captions: Vec<_> = blocks.iter().filter(|block| block.kind == BlockKind::Caption).collect();
     captions.sort_by(|left, right| left.bounds.top.total_cmp(&right.bounds.top));
-    let mut assets = Vec::<Asset>::new();
-    let mut used = vec![false; rasters.len()];
+    let mut used: Vec<_> = rasters.iter().map(|(bounds, _)| {
+        assets.iter().any(|asset| contains_bounds(asset.bounds, *bounds))
+    }).collect();
     for caption in captions {
         let Some(is_figure) = caption_type(&caption.text) else { continue; };
         let mark = caption.bounds;
@@ -1937,7 +2189,7 @@ fn add_assets(
             // say) has no raster and no prose-free gap above the caption; its
             // grid still identifies the region. When a raster sits by the
             // caption, the vector heuristic is not needed and could overreach.
-            let raster_near = rasters.iter().any(|raster| {
+            let raster_near = rasters.iter().any(|(raster, _)| {
                 mark.overlap_x(*raster) > 20.0
                     && (-3.0..65.0).contains(&(mark.top - raster.bottom))
             });
@@ -1947,7 +2199,7 @@ fn add_assets(
             table_region(page, mark, columns, &assets)
         };
         let mut raster_bounds: Option<Bounds> = None;
-        for (index, &raster) in rasters.iter().enumerate() {
+        for (index, &(raster, _)) in rasters.iter().enumerate() {
             if used[index] { continue; }
             let near_above = mark.overlap_x(raster) > 20.0 && (-3.0..65.0).contains(&(mark.top - raster.bottom));
             let near_below = !is_figure && mark.overlap_x(raster) > 20.0 && (-3.0..40.0).contains(&(raster.top - mark.bottom));
@@ -1974,8 +2226,8 @@ fn add_assets(
             bounds, caption: Some(mark),
         });
     }
-    assets.extend(rasters.into_iter().zip(used).filter_map(|(bounds, used)| {
-        (!used).then_some(Asset { kind: BlockKind::Figure, bounds, caption: None })
+    assets.extend(rasters.into_iter().zip(used).filter_map(|((bounds, caption_only), used)| {
+        (!used && !caption_only).then_some(Asset { kind: BlockKind::Figure, bounds, caption: None })
     }));
 
     blocks.retain(|block| {
@@ -2231,6 +2483,94 @@ mod tests {
     fn fixture_line(left: f32, y: f32, width: f32, height: f32, text: &str) -> Line {
         Line { bounds: Bounds::from_size(left, y, width, height), text: text.into(),
             last_word_right: None, font_heights: vec![height], cell_breaks: vec![], words: vec![] }
+    }
+
+    #[test]
+    fn restores_standalone_bold_headings_without_promoting_inline_emphasis() {
+        let xml = br#"<page number="16">
+<text top="144" left="57" width="48" height="11" font="2"><b>Document information </b></text>
+<text top="205" left="57" width="320" height="10" font="3"><b>Not a heading</b> because the rest is plain text</text>
+</page>"#;
+        let (_, bold) = parse_visual_layout(xml);
+        assert_eq!(bold[&16].len(), 1);
+        let block = |top, height, text: &str| Block {
+            kind: BlockKind::Paragraph, page: 16, text: text.to_owned(),
+            bounds: Bounds::from_size(57.0, top, 300.0, height),
+        };
+        let mut blocks = vec![block(144.0, 11.0, "Document information"),
+            block(166.0, 23.0, "The following paragraph contains ordinary text."),
+            block(205.0, 10.0, "Not a heading"),
+            block(230.0, 10.0, "The next paragraph is also ordinary text.")];
+        restore_emphasized_headings(&mut blocks, &bold[&16]);
+        assert_eq!(blocks[0].kind, BlockKind::Heading);
+        assert_eq!(blocks[1].kind, BlockKind::Paragraph);
+        assert_eq!(blocks[2].kind, BlockKind::Paragraph);
+    }
+
+    #[test]
+    fn contents_requires_heading_and_preserves_printed_page_labels() {
+        use BlockKind::*;
+        let mut blocks: Vec<_> = [
+            (Heading, "Table of contents"), (Paragraph, "1.2 A subheading ........ 12"),
+            (Paragraph, "Preface … iv"), (Paragraph, "This is ordinary prose..."),
+            (Paragraph, "Not in the contents .... 9"),
+        ].into_iter().map(|(kind, text)| Block {
+            kind, page: 2, text: text.into(), bounds: Bounds::from_size(50.0, 90.0, 500.0, 11.0),
+        }).collect();
+        mark_contents(&mut blocks);
+        assert_eq!(blocks.iter().map(|block| block.kind).collect::<Vec<_>>(),
+            [Heading, Contents, Contents, Paragraph, Paragraph]);
+        assert_eq!(contents_entry(&blocks[1].text), Some(("1.2 A subheading", "12")));
+        assert_eq!(contents_entry(&blocks[2].text), Some(("Preface", "iv")));
+        blocks[0].text = "Background".into();
+        blocks[1].kind = Paragraph;
+        blocks[2].kind = Paragraph;
+        mark_contents(&mut blocks);
+        assert_eq!(blocks[1].kind, Paragraph);
+    }
+
+    #[test]
+    fn repeated_headers_and_column_geometry_keep_both_fragments_of_a_page_spanning_table() {
+        let make = |number, start: f32, different_header| {
+            let mut lines = vec![fixture_line(58.0, start, 47.0, 11.0, "Field"),
+                fixture_line(208.0, start, 56.0, 11.0, if different_header { "Examples" } else { "Meaning" })];
+            for row in 0..4 {
+                let y = start + 24.0 + row as f32 * 35.0;
+                lines.push(fixture_line(58.0, y, 115.0, 11.0, "A component name"));
+                lines.push(fixture_line(208.0, y, 300.0, 11.0, "A descriptive table cell."));
+                lines.push(fixture_line(208.0, y + 15.0, 160.0, 11.0, "Wrapped cell text."));
+            }
+            if number == 2 {
+                lines.push(fixture_line(54.0, start + 186.0, 465.0, 11.0, "A normal paragraph below the table."));
+            }
+            Page { number, width: 595.0, height: 842.0, groups: vec![lines] }
+        };
+        let mut unrelated = vec![make(1, 600.0, false), make(2, 90.0, true)];
+        assert!(take_continued_tables(&mut unrelated, 11.0).is_empty());
+        let mut pages = vec![make(1, 600.0, false), make(2, 90.0, false)];
+        let assets = take_continued_tables(&mut pages, 11.0);
+        assert_eq!(assets.len(), 2);
+        for number in [1, 2] {
+            let [asset] = &assets[&number][..] else { panic!("one table per source page") };
+            assert_eq!(asset.kind, BlockKind::Table);
+            assert!(asset.bounds.width() > 450.0);
+        }
+        assert!(pages[0].groups.is_empty());
+        assert_eq!(pages[1].groups[0][0].text, "A normal paragraph below the table.");
+    }
+
+    #[test]
+    fn matching_outer_image_repeated_across_three_pages_is_filtered_but_body_figure_is_not() {
+        let pages: Vec<_> = (1..=3).map(|number| Page { number, width: 600.0, height: 800.0,
+            groups: vec![vec![fixture_line(55.0, 95.0, 440.0, 11.0, "Body paragraph")]],
+        }).collect();
+        let logo = Bounds { left: 400.0, top: 30.0, right: 520.0, bottom: 65.0 };
+        let figure = Bounds { left: 110.0, top: 200.0, right: 480.0, bottom: 400.0 };
+        let images = (1..=3).map(|n| (n, vec![logo, figure])).collect();
+        let found = running_image_margins(&pages, &images);
+        assert_eq!(found.len(), 3);
+        assert_eq!(found[&1], vec![logo]);
+        assert!(running_image_margins(&pages[..2], &images).is_empty());
     }
 
     #[test]

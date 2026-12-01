@@ -48,9 +48,9 @@ impl UpdateControl {
         let (label, enabled, primary) = match &self.state {
             State::Idle => ("检查更新".into(), true, false),
             State::Checking { .. } => ("检查更新中…".into(), false, false),
-            State::Available(release) => (format!("更新到 {}", release.version).into(), true, true),
+            State::Available(release) => (format!("{} · 更新到 {}", release.source_name(), release.version).into(), true, true),
             State::Downloading { percent: 100, .. } => ("正在校验…".into(), false, false),
-            State::Downloading { percent, .. } => (format!("下载中 {percent}%").into(), false, false),
+            State::Downloading { release, percent } => (format!("{} 下载 {percent}%", release.source_name()).into(), false, false),
             State::Ready { automatic: false, .. } => ("重试安装".into(), true, true),
             State::Ready { .. } | State::Launching => ("正在启动更新…".into(), false, false),
         };

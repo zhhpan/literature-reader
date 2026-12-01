@@ -162,6 +162,13 @@ enum Event {
     TranslationPreview { revision: u64, rows: TranslationRows },
     Translated { revision: u64, rows: TranslationRows, saved: bool },
     TranslationEnded(usize, Result<(), String>),
+    #[cfg(windows)]
+    SelectionReadyToSend { generation: usize, elapsed: Duration },
+    #[cfg(windows)]
+    SelectionPreview { generation: usize, block: usize, translation: TranslatedText, first: Duration },
+    #[cfg(windows)]
+    SelectionTranslated { generation: usize, block: usize, source: String, model: String,
+        translation: TranslatedText, elapsed: Duration },
 }
 
 enum CacheState {
@@ -169,6 +176,14 @@ enum CacheState {
     Loading,
     Ready(Cache),
     Failed,
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct SelectionTiming {
+    ready: Option<Duration>,
+    first: Option<Duration>,
+    total: Option<Duration>,
 }
 
 pub struct ActiveTranslation {
@@ -225,6 +240,14 @@ pub struct Reader {
     pub translation_model: Option<String>,
     pub translation: Option<ActiveTranslation>,
     pub translation_error: Option<String>,
+    #[cfg(windows)]
+    pub selection_translation: Option<(usize, TranslatedText)>,
+    #[cfg(windows)]
+    selection_preview: Option<(usize, TranslatedText)>,
+    #[cfg(windows)]
+    selection_cached: Option<(String, String, TranslatedText)>,
+    #[cfg(windows)]
+    selection_timing: Option<SelectionTiming>,
     pub credits: DocumentCredits,
     credits_loaded: bool,
     preferred_model: Option<String>,
@@ -288,6 +311,14 @@ impl Reader {
             translation_model: None, translation: None, pending_scope: None,
             translation_total: 0, translation_preview: HashMap::new(), changed_translations: Vec::new(),
             translation_error: None, login_cancel: None, login_url: None,
+            #[cfg(windows)]
+            selection_translation: None,
+            #[cfg(windows)]
+            selection_preview: None,
+            #[cfg(windows)]
+            selection_cached: None,
+            #[cfg(windows)]
+            selection_timing: None,
             credits: DocumentCredits::default(), credits_loaded: false,
             images: HashMap::new(), image_bytes: 0,
             image_use: 0, failed_images: HashMap::new(), requested_images: HashSet::new(),
@@ -505,10 +536,132 @@ impl Reader {
             return;
         }
         self.pending_scope = Some(scope);
+        #[cfg(windows)]
+        self.clear_selection_translation();
         if matches!(self.translation_cache, CacheState::Failed) {
             self.translation_cache = CacheState::Pending;
         }
         self.start_requested_translation();
+    }
+
+    /// Translate only the selected text, without replacing any cached paragraph translation.
+    #[cfg(windows)]
+    pub fn translate_selection(&mut self, block: usize, text: String) -> bool {
+        if self.translation.is_some() || !self.can_translate() || text.trim().is_empty()
+            || !self.document.as_ref().is_some_and(|doc| block < doc.blocks.len()) {
+            return false;
+        }
+        let (Some(model_id), Some(pdf_id)) = (&self.model, self.pdf_id) else { return false };
+        let Some(model) = self.models.iter().find(|model| &model.id == model_id).cloned()
+            else { return false };
+        self.pending_scope = None;
+        self.translation_error = None;
+        self.clear_selection_translation();
+        if let Some((_, _, cached)) = self.selection_cached.as_ref()
+            .filter(|(source, cached_model, _)| *source == text && *cached_model == model.id) {
+            self.selection_translation = Some((block, cached.clone()));
+            self.changed_translations.push(block);
+            return true;
+        }
+        self.selection_timing = Some(SelectionTiming::default());
+        let started = Instant::now();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let generation = self.generation;
+        let revision = self.translation_layout_reset;
+        let send = self.send.clone();
+        self.translation = Some(ActiveTranslation {
+            done: 0, total: 1, generation, cancel: cancel.clone(), output_rate: None,
+        });
+        thread::spawn(move || {
+            let result = (|| {
+                let mut translator = Translator::new(&model, &cancel, |rate| {
+                    let _ = send.send(Event::TranslationRate { revision, rate });
+                })?;
+                let _ = send.send(Event::SelectionReadyToSend { generation, elapsed: started.elapsed() });
+                let mut ready = None;
+                let mut first = None;
+                let mut last_preview = None;
+                translator.translate_batch(&[text.as_str()], TranslationStyle::Prose, &cancel, |update| {
+                    match update {
+                        TranslationUpdate::Ready(rows) => {
+                            if let Some((_, translation)) = rows.into_iter().next()
+                                && !cancel.load(Ordering::Relaxed) {
+                                ready = Some(translation);
+                            }
+                        }
+                        TranslationUpdate::Credits(usage) => {
+                            let key = document_credits::save(pdf_id, usage).ok();
+                            let _ = send.send(Event::CreditsRecorded { pdf_id, key, usage });
+                        }
+                        TranslationUpdate::Preview(rows) => {
+                            let elapsed = started.elapsed();
+                            if let Some((_, translation)) = rows.into_iter().next()
+                                && !cancel.load(Ordering::Relaxed)
+                                && last_preview.is_none_or(|last| elapsed - last >= Duration::from_millis(140)) {
+                                let first = *first.get_or_insert(elapsed);
+                                last_preview = Some(elapsed);
+                                let _ = send.send(Event::SelectionPreview { generation, block, translation, first });
+                            }
+                        }
+                    }
+                    Ok(())
+                })?;
+                if !cancel.load(Ordering::Relaxed) {
+                    let Some(translation) = ready else {
+                        return Err("未返回可用的选区译文，请重试。".into());
+                    };
+                    let _ = send.send(Event::SelectionTranslated {
+                        generation, block, source: text, model: model.id.clone(), translation, elapsed: started.elapsed(),
+                    });
+                }
+                Ok(())
+            })();
+            let _ = send.send(Event::TranslationEnded(generation, result));
+        });
+        true
+    }
+
+    #[cfg(windows)]
+    pub fn visible_selection_translation(&self) -> Option<(usize, &TranslatedText)> {
+        self.selection_translation.as_ref().or(self.selection_preview.as_ref())
+            .map(|(index, result)| (*index, result))
+    }
+
+    #[cfg(windows)]
+    pub fn selection_status(&self) -> Option<String> {
+        if let Some(timing) = &self.selection_timing {
+            let s = |duration: Duration| duration.as_secs_f64();
+            return Some(match (timing.ready, timing.first, timing.total) {
+                (_, Some(first), Some(total)) => format!("选译完成：首字 {:.1}s · 总计 {:.1}s", s(first), s(total)),
+                (_, None, Some(total)) => format!("选译完成：{:.1}s", s(total)),
+                (_, Some(first), None) => format!("正在输出选区译文 · 首字 {:.1}s", s(first)),
+                (Some(ready), None, None) => format!("正在等模型返回 · 启动 {:.1}s", s(ready)),
+                _ => "正在启动选译…".into(),
+            });
+        }
+        self.selection_translation.is_some().then(|| "选译完成 · 已复用本次阅读缓存".into())
+    }
+
+    #[cfg(windows)]
+    fn clear_selection_preview(&mut self) -> bool {
+        if let Some((index, _)) = self.selection_preview.take() {
+            self.changed_translations.push(index);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn clear_selection_translation(&mut self) -> bool {
+        self.selection_timing = None;
+        let preview = self.clear_selection_preview();
+        if let Some((index, _)) = self.selection_translation.take() {
+            self.changed_translations.push(index);
+            true
+        } else {
+            preview
+        }
     }
 
     fn load_translation_cache(&mut self) {
@@ -612,6 +765,11 @@ impl Reader {
         self.unsaved_translations.clear();
         self.translated_count = 0;
         self.translation_preview.clear();
+        #[cfg(windows)]
+        {
+            self.clear_selection_translation();
+            self.selection_cached = None;
+        }
         self.changed_translations.clear();
         self.translation_layout_reset += 1;
     }
@@ -796,10 +954,43 @@ impl Reader {
                     }
                     self.apply_translations(rows);
                 }
+                #[cfg(windows)]
+                Event::SelectionReadyToSend { generation, elapsed } if generation == self.generation => {
+                    if let Some(timing) = &mut self.selection_timing { timing.ready = Some(elapsed); }
+                }
+                #[cfg(windows)]
+                Event::SelectionPreview { generation, block, translation, first }
+                    if generation == self.generation
+                        && self.translation.as_ref().is_some_and(|job| !job.stopping()) =>
+                {
+                    if let Some(timing) = &mut self.selection_timing {
+                        timing.first = Some(first);
+                        self.selection_preview = Some((block, translation));
+                        self.changed_translations.push(block);
+                    }
+                }
+                #[cfg(windows)]
+                Event::SelectionTranslated { generation, block, source, model, translation, elapsed }
+                    if generation == self.generation
+                        && self.translation.as_ref().is_some_and(|job| !job.stopping()) =>
+                {
+                    self.clear_selection_preview();
+                    self.selection_cached = Some((source, model, translation.clone()));
+                    if let Some(timing) = &mut self.selection_timing {
+                        timing.total = Some(elapsed);
+                        self.selection_translation = Some((block, translation));
+                        self.changed_translations.push(block);
+                    }
+                }
                 Event::TranslationEnded(generation, result) => {
                     if self.translation.as_ref().is_some_and(|job| job.generation == generation) {
                         let stopped = self.translation.take().is_some_and(|job| job.stopping());
                         self.update_translation_preview(Vec::new());
+                        #[cfg(windows)]
+                        {
+                            self.clear_selection_preview();
+                            if stopped || result.is_err() { self.selection_timing = None; }
+                        }
                         if generation == self.generation && !stopped {
                             self.translation_error = result.err();
                             self.refresh_account();
@@ -962,6 +1153,33 @@ fn translate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn selected_preview_is_visible_before_completion_but_caches_only_final_text() {
+        let mut reader = Reader::new_headless(false);
+        let generation = reader.generation;
+        let make = |text: &str| TranslatedText { text: text.into(), formulas: Vec::new() };
+        reader.selection_timing = Some(SelectionTiming::default());
+        reader.translation = Some(ActiveTranslation {
+            done: 0, total: 1, generation, cancel: Arc::new(AtomicBool::new(false)), output_rate: None,
+        });
+        reader.send.send(Event::SelectionPreview {
+            generation, block: 3, translation: make("部分"), first: Duration::from_millis(350),
+        }).unwrap();
+        reader.poll();
+        assert_eq!(reader.visible_selection_translation().map(|(_, result)| result.text.as_str()), Some("部分"));
+        assert!(reader.selection_cached.is_none());
+        assert!(reader.selection_translation.is_none());
+        reader.send.send(Event::SelectionTranslated {
+            generation, block: 3, source: "exact source".into(), model: "model".into(),
+            translation: make("最终"), elapsed: Duration::from_secs(2),
+        }).unwrap();
+        reader.poll();
+        assert_eq!(reader.visible_selection_translation().map(|(_, result)| result.text.as_str()), Some("最终"));
+        assert_eq!(reader.selection_cached.as_ref().map(|(source, _, _)| source.as_str()), Some("exact source"));
+        assert!(reader.translations.is_empty());
+    }
 
     #[test]
     fn translation_scopes_keep_references_explicit() {

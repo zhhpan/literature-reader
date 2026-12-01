@@ -204,7 +204,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                     let action = view.hit(point);
                     let dismissed = !inside_account && action != Some(Action::Account) && view.dismiss_account();
                     let selecting = view.reader.signed_in && !inside_account && action.is_none() && view.begin_text_selection(point);
-                    let changed = (selecting || view.clear_text_selection()) || dismissed;
+                    let preserve_selection = action == Some(Action::TranslateSelection);
+                    let changed = (selecting || (!preserve_selection && view.clear_text_selection())) || dismissed;
                     view.mouse_press = if selecting { Some(MousePress::Text) } else { action.map(MousePress::Action) };
                     (selecting, changed)
                 };
@@ -256,11 +257,37 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                 if let Some((label, text)) = copy_at(&*ptr, point) {
                     let mut screen = point;
                     ClientToScreen(hwnd, &mut screen);
-                    if menu_at(hwnd, screen, &[(1, label.into(), false)]) == 1
-                        && GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut View == ptr
-                        && (*ptr).reader.signed_in
-                    {
-                        copy_text(hwnd, &text);
+                    let view = &*ptr;
+                    let source = view.selected_text_at(point).and_then(|_| view.selected_source());
+                    let mut items = vec![(1, label.into(), false)];
+                    if source.is_some() && view.reader.can_translate() && view.reader.translation.is_none() {
+                        items.insert(0, (2, "翻译选中文本（Ctrl+T）".into(), false));
+                    }
+                    if view.reader.selection_translation.is_some() {
+                        items.push((3, "收起选区译文".into(), false));
+                    }
+                    let selected = menu_at(hwnd, screen, &items);
+                    if GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut View == ptr && (*ptr).reader.signed_in {
+                        match selected {
+                            1 => { copy_text(hwnd, &text); }
+                            2 => {
+                                if let Some((block, source)) = source {
+                                    let view = &mut *ptr;
+                                    if view.reader.translate_selection(block, source) {
+                                        if view.reading_mode == ReadingMode::Translated {
+                                            view.set_reading_mode(ReadingMode::Original);
+                                        }
+                                        redraw(hwnd);
+                                    }
+                                }
+                            }
+                            3 => {
+                                (*ptr).clear_text_selection();
+                                (*ptr).reader.clear_selection_translation();
+                                redraw(hwnd);
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -318,7 +345,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                         return 0;
                     }
                     VK_ESCAPE => {
-                        let changed = (*ptr).dismiss_account() | (*ptr).clear_text_selection();
+                        let changed = (*ptr).dismiss_account() | (*ptr).clear_text_selection()
+                            | (*ptr).reader.clear_selection_translation();
                         cancel_mouse_press(hwnd, ptr);
                         if changed {
                             redraw(hwnd);
@@ -329,7 +357,19 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                 }
                 let action = match key {
                     VK_O if ctrl => Some(Action::Open),
-                    VK_T if ctrl => Some(Action::TranslateMenu),
+                    VK_T if ctrl => {
+                        let view = &mut *ptr;
+                        if let Some((block, source)) = view.selected_source() {
+                            if view.reader.translate_selection(block, source) {
+                                if view.reading_mode == ReadingMode::Translated {
+                                    view.set_reading_mode(ReadingMode::Original);
+                                }
+                                redraw(hwnd);
+                            }
+                            return 0;
+                        }
+                        Some(Action::TranslateMenu)
+                    },
                     VK_LEFT if pdf_view => Some(Action::Previous),
                     VK_RIGHT if pdf_view => Some(Action::Next),
                     VK_HOME if ctrl && pdf_view => Some(Action::GoTo(1)),
@@ -535,6 +575,26 @@ fn activate(hwnd: HWND, ptr: *mut View, action: Action) {
                     _ => {}
                 }
             }
+            Action::ReadingMenu => {
+                let view = &*ptr;
+                let modes = [ReadingMode::Original, ReadingMode::Bilingual, ReadingMode::Translated];
+                let items: Vec<_> = modes.iter().enumerate().map(|(i, mode)| {
+                    ((i + 1) as u32, mode.label().into(), !view.pdf_view && view.reading_mode == *mode)
+                }).collect();
+                let picked = dropdown(hwnd, menu_anchor(view, action), &items);
+                if GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut View != ptr { return; }
+                if let Some(mode) = picked.checked_sub(1).and_then(|i| modes.get(i as usize)) {
+                    (*ptr).set_reading_mode(*mode);
+                }
+            }
+            Action::TranslateSelection => {
+                let view = &mut *ptr;
+                if let Some((block, source)) = view.selected_source()
+                    && view.reader.translate_selection(block, source)
+                    && view.reading_mode == ReadingMode::Translated {
+                    view.set_reading_mode(ReadingMode::Original);
+                }
+            }
             Action::TranslateMenu => {
                 let (anchor, items) = {
                     let view = &*ptr;
@@ -563,9 +623,18 @@ fn activate(hwnd: HWND, ptr: *mut View, action: Action) {
                 }
                 let view = &mut *ptr;
                 match selection {
-                    1 => view.reader.start_translation(TranslateScope::Page(view.reader.page)),
-                    2 => view.reader.start_translation(TranslateScope::All),
-                    3 => view.reader.start_translation(TranslateScope::References),
+                    1 => {
+                        view.set_reading_mode(ReadingMode::Bilingual);
+                        view.reader.start_translation(TranslateScope::Page(view.reader.page));
+                    }
+                    2 => {
+                        view.set_reading_mode(ReadingMode::Translated);
+                        view.reader.start_translation(TranslateScope::All);
+                    }
+                    3 => {
+                        view.set_reading_mode(ReadingMode::Bilingual);
+                        view.reader.start_translation(TranslateScope::References);
+                    }
                     _ => {}
                 }
             }
@@ -631,7 +700,8 @@ fn activate(hwnd: HWND, ptr: *mut View, action: Action) {
                     Action::GoTo(page) => view.goto(page),
                     Action::Previous => view.goto(view.reader.page.saturating_sub(1)),
                     Action::Next => view.goto(view.reader.page + 1),
-                    Action::Bilingual | Action::Pdf => view.switch_pdf_view(action == Action::Pdf),
+                    Action::Pdf => view.switch_pdf_view(!view.pdf_view),
+                    Action::ShowOriginal(index) => view.show_original(index),
                     Action::Stop => view.reader.cancel_translation(),
                     _ => unreachable!(),
                 }
@@ -713,7 +783,10 @@ fn copy_at(view: &View, point: POINT) -> Option<(&'static str, String)> {
         return Some(("复制选中文字", text));
     }
     let hit = view.copy_targets.iter().find(|item| contains(item.rect, point))?;
-    if hit.translation {
+    if hit.selection {
+        let (_, translation) = view.reader.selection_translation.as_ref().filter(|(index, _)| *index == hit.index)?;
+        Some(("复制选区译文", translation.text.clone()))
+    } else if hit.translation {
         Some(("复制中文翻译", view.reader.translations.get(hit.index)?.as_ref()?.clone()))
     } else {
         Some(("复制原文", view.reader.document.as_ref()?.blocks.get(hit.index)?.text.clone()))

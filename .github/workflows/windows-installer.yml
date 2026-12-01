@@ -308,6 +308,7 @@ jobs:
               -AppExecutable $reader `
               -RuntimeDir $layout `
               -OutputDir target/tern-layout `
+              -Version $env:VERSION `
               -ReleaseTag $env:GITHUB_REF_NAME
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

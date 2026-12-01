@@ -486,6 +486,7 @@ fn kind_name(kind: BlockKind) -> &'static str {
         BlockKind::Equation => "equation",
         BlockKind::Caption => "caption",
         BlockKind::ReferenceHeading => "reference_heading",
+        BlockKind::Contents => "contents",
         BlockKind::Reference => "reference",
         BlockKind::Figure => "figure",
         BlockKind::Table => "table",
