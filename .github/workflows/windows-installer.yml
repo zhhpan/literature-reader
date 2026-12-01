@@ -433,7 +433,7 @@ jobs:
     if: ${{ !cancelled() && (needs.publish.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.mirror_tag != '')) }}
     needs: [publish]
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 55
     concurrency:
       group: gitee-release-mirror
       cancel-in-progress: false

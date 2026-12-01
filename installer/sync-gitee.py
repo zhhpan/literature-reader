@@ -23,6 +23,12 @@ class MirrorError(RuntimeError):
     pass
 
 
+class GiteeRequestError(MirrorError):
+    def __init__(self, message, retryable):
+        super().__init__(message)
+        self.retryable = retryable
+
+
 def version(tag):
     if not re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", tag):
         raise MirrorError(f"not a stable release tag: {tag}")
@@ -106,11 +112,18 @@ class Gitee:
         try:
             response = self.session.request(method, self.api + path,
                                             params={"access_token": self.token}, **kwargs)
-        except requests.RequestException:
-            raise MirrorError(f"Gitee API request failed: {method} {path}") from None
+        except requests.RequestException as exc:
+            # Exception messages can contain the URL, including the access token.
+            raise GiteeRequestError(
+                f"Gitee API {method} {path}: {type(exc).__name__}",
+                isinstance(exc, (requests.Timeout, requests.ConnectionError)),
+            ) from None
         if response.status_code not in expected:
             msg = response.text[:300].replace(self.token, "[redacted]")
-            raise MirrorError(f"Gitee API {method} {path}: HTTP {response.status_code}: {msg}")
+            raise GiteeRequestError(
+                f"Gitee API {method} {path}: HTTP {response.status_code}: {msg}",
+                response.status_code in (408, 429, 500, 502, 503, 504),
+            )
         return response
 
     def get_or_create_release(self, commit):
@@ -143,17 +156,49 @@ class Gitee:
         return f"{self.web}/releases/download/{self.tag}/{name}"
 
     def ensure_asset(self, release, name, path, size, digest):
-        existing = [item for item in release.get("assets", []) if item.get("name") == name]
-        if len(existing) > 1:
-            raise MirrorError(f"duplicate existing Gitee attachment: {name}")
-        if not existing:
-            with path.open("rb") as handle:
-                self.request("POST", f"/releases/{release['id']}/attach_files", (200, 201),
-                             files={"file": (name, handle)}, timeout=900)
+        def attachment_present(metadata):
+            existing = [item for item in metadata.get("assets", []) if item.get("name") == name]
+            if len(existing) > 1:
+                raise MirrorError(f"duplicate existing Gitee attachment: {name}")
+            return bool(existing)
+
         url = self.asset_url(name)
+        outcome = "verified existing"
+        if not attachment_present(release):
+            endpoint = f"/releases/{release['id']}/attach_files"
+            for attempt in range(1, 4):
+                print(f"uploading {name} ({size} bytes), attempt {attempt}/3", flush=True)
+                try:
+                    with path.open("rb") as handle:
+                        self.request("POST", endpoint, (200, 201),
+                                     files={"file": (name, handle)}, timeout=(20, 180))
+                except GiteeRequestError as exc:
+                    if not exc.retryable:
+                        raise MirrorError(f"failed to upload {name}: {exc}") from None
+                    print(f"uncertain upload {name}: {exc}; checking the release", flush=True)
+                    # A lost response does not prove the upload failed. Wait for
+                    # Gitee's attachment listing before sending the bytes again.
+                    found = False
+                    for delay in (2, 5, 10):
+                        time.sleep(delay)
+                        current = self.request("GET", f"/releases/{release['id']}", (200,), timeout=(15, 30)).json()
+                        if not isinstance(current, dict) or current.get("id") != release["id"] or current.get("tag_name") != self.tag:
+                            raise MirrorError(f"could not reconcile the upload of {name}")
+                        if attachment_present(current):
+                            found = True
+                            break
+                    if found:
+                        outcome = "recovered and verified"
+                        break
+                    if attempt == 3:
+                        raise MirrorError(f"failed to upload {name} after {attempt} attempts: {exc}") from None
+                else:
+                    outcome = "uploaded and verified"
+                    break
         check_public_bytes(url, size, digest)
-        print(f"{'verified existing' if existing else 'uploaded and verified'} {name}", flush=True)
+        print(f"{outcome} {name}", flush=True)
         return url
+
 
 
 def check_public_bytes(url, size, digest):

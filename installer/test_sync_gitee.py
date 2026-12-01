@@ -74,6 +74,45 @@ class MirrorTests(unittest.TestCase):
                 mirror.ensure_asset(release, "abcd.zip", Path("unused"), 42, OID)
             call.assert_not_called()
 
+    def test_ambiguous_upload_is_reconciled_without_sending_duplicate(self):
+        mirror = m.Gitee("owner/project", TAG, "token")
+        release = {"id": 42, "tag_name": TAG, "assets": []}
+        current = {**release, "assets": [{"name": "asset.zip"}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            asset = Path(tmp) / "asset.zip"
+            asset.write_bytes(b"abc")
+            with patch.object(mirror, "request", side_effect=[
+                m.GiteeRequestError("ReadTimeout", True),
+                Mock(json=lambda: release), Mock(json=lambda: current),
+            ]) as call, patch.object(m, "check_public_bytes") as verify, patch.object(m.time, "sleep"):
+                url = mirror.ensure_asset(release, asset.name, asset, 3, OID)
+            self.assertEqual([c.args[0] for c in call.call_args_list], ["POST", "GET", "GET"])
+            verify.assert_called_once_with(url, 3, OID)
+
+    def test_missing_upload_retries_with_full_file_and_permanent_error_is_not_retried(self):
+        mirror = m.Gitee("owner/project", TAG, "token")
+        release = {"id": 42, "tag_name": TAG, "assets": []}
+        with tempfile.TemporaryDirectory() as tmp:
+            asset = Path(tmp) / "asset.zip"
+            asset.write_bytes(b"abc")
+            uploaded = []
+            def request(method, endpoint, expected, **kwargs):
+                if method == "GET":
+                    return Mock(json=lambda: release)
+                uploaded.append(kwargs["files"]["file"][1].read())
+                if len(uploaded) == 1:
+                    raise m.GiteeRequestError("HTTP 503", True)
+                return Mock()
+            with patch.object(mirror, "request", side_effect=request), \
+                    patch.object(m, "check_public_bytes") as verify, patch.object(m.time, "sleep"):
+                mirror.ensure_asset(release, asset.name, asset, 3, OID)
+            self.assertEqual(uploaded, [b"abc", b"abc"])
+            verify.assert_called_once()
+            with patch.object(mirror, "request", side_effect=m.GiteeRequestError("HTTP 403", False)) as call:
+                with self.assertRaisesRegex(m.MirrorError, "asset.zip: HTTP 403"):
+                    mirror.ensure_asset(release, asset.name, asset, 3, OID)
+                call.assert_called_once()
+
     def test_public_download_checks_content_not_just_status(self):
         response = Mock()
         response.__enter__ = Mock(return_value=response)
