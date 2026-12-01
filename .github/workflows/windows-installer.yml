@@ -2,6 +2,11 @@ name: Desktop packages
 
 on:
   workflow_dispatch:
+    inputs:
+      mirror_tag:
+        description: 'Existing GitHub release to mirror to Gitee without rebuilding (e.g. v0.2.1)'
+        required: false
+        type: string
   push:
     tags: ['v[0-9]+.[0-9]+.[0-9]+']
 
@@ -14,6 +19,7 @@ concurrency:
 
 jobs:
   build:
+    if: github.event_name != 'workflow_dispatch' || inputs.mirror_tag == ''
     name: Windows x64
     runs-on: windows-2025
     timeout-minutes: 30
@@ -155,6 +161,7 @@ jobs:
           compression-level: 0
 
   build_wayland:
+    if: github.event_name != 'workflow_dispatch' || inputs.mirror_tag == ''
     name: Linux Wayland x86_64
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -421,34 +428,39 @@ jobs:
           $release.html_url
 
   sync_gitee:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    name: Mirror release to Gitee
+    if: ${{ !cancelled() && (needs.publish.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.mirror_tag != '')) }}
     needs: [publish]
-    runs-on: windows-2025
-    timeout-minutes: 30
-    permissions:
-      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    concurrency:
+      group: gitee-release-mirror
+      cancel-in-progress: false
     steps:
-      - name: Check out source
+      - name: Check out the sync script and release tags
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Download the installer
+      - name: Download existing GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+          MIRROR_TAG: ${{ inputs.mirror_tag || github.ref_name }}
         run: |
-          gh release download $env:GITHUB_REF_NAME --dir gitee-assets --clobber
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -m pip install --quiet requests
+          set -euo pipefail
+          [[ "$MIRROR_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          git rev-parse --verify "refs/tags/${MIRROR_TAG}^{commit}"
+          gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${MIRROR_TAG}" > "$RUNNER_TEMP/lr-release.json"
+          gh release download "$MIRROR_TAG" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/lr-assets"
 
-      - name: Mirror the release to Gitee
+      - name: Mirror and verify existing packages
         env:
           GITEE_TOKEN: ${{ secrets.GITEE_TOKEN }}
-          GH_TOKEN: ${{ github.token }}
+          MIRROR_TAG: ${{ inputs.mirror_tag || github.ref_name }}
         run: |
-          python installer/sync-gitee.py `
-              --tag $env:GITHUB_REF_NAME `
-              --assets gitee-assets `
-              --token $env:GITEE_TOKEN
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python3 -m venv "$RUNNER_TEMP/lr-mirror"
+          "$RUNNER_TEMP/lr-mirror/bin/python" -m pip install --quiet requests
+          "$RUNNER_TEMP/lr-mirror/bin/python" installer/sync-gitee.py \
+            --tag "$MIRROR_TAG" --assets "$RUNNER_TEMP/lr-assets" \
+            --github-release "$RUNNER_TEMP/lr-release.json" --repo "$GITHUB_REPOSITORY"

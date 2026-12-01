@@ -1,0 +1,110 @@
+"""Offline regression tests for the Gitee release mirror."""
+import hashlib
+import importlib.util
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+spec = importlib.util.spec_from_file_location("sync_gitee", Path(__file__).with_name("sync-gitee.py"))
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+TAG = "v0.2.1"
+OID = "a" * 40
+
+
+class MirrorTests(unittest.TestCase):
+    def test_asset_digest_verification_and_split(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(m, "PART_BYTES", 3):
+            root = Path(tmp)
+            names = [f"LiteratureReader-Setup-{TAG[1:]}-x64.exe",
+                     f"LiteratureReader-Wayland-{TAG[1:]}-x86_64.tar.gz",
+                     "literature-reader-tern-backend-win-x64.zip",
+                     "literature-reader-tern-layout-win-x64.zip",
+                     "literature-reader-tern.json", "literature-reader-tern-layout.json"]
+            data = b"ABCDEFG"
+            assets = []
+            for name in names:
+                (root / name).write_bytes(data)
+                assets.append({"name": name, "size": len(data),
+                               "digest": "sha256:" + hashlib.sha256(data).hexdigest()})
+            meta = {"tag_name": TAG, "assets": assets}
+            _, parts, other = m.prepare_assets(TAG, root, meta, root)
+            self.assertEqual(b"".join(p.read_bytes() for _, p, _, _ in parts), data)
+            self.assertEqual([n for _, _, n, _ in parts], [3, 3, 1])
+            self.assertEqual(len(other), 5)
+            (root / names[1]).write_bytes(b"ABCDxFG")
+            with self.assertRaises(m.MirrorError):
+                m.prepare_assets(TAG, root, meta, root)
+
+    def test_create_release_with_explicit_commit(self):
+        mirror = m.Gitee("owner/project", TAG, "token")
+        release = {"id": 42, "tag_name": TAG, "target_commitish": OID}
+        with patch.object(mirror, "request", side_effect=[
+            Mock(status_code=404), Mock(status_code=201, json=lambda: release),
+        ]) as call:
+            self.assertEqual(mirror.get_or_create_release(OID), release)
+            self.assertEqual(call.call_args.kwargs["data"]["target_commitish"], OID)
+        with patch.object(mirror, "request", return_value=Mock(status_code=200, json=lambda: release)) as call:
+            self.assertEqual(mirror.get_or_create_release(OID), release)
+            call.assert_called_once()
+            self.assertEqual(call.call_args.args[0], "GET")
+
+    def test_reuse_public_attachment_never_deletes_or_reuploads(self):
+        mirror = m.Gitee("owner/project", TAG, "token")
+        release = {"id": 42, "assets": [{"name": "abcd.zip"}]}
+        with patch.object(mirror, "request") as call, patch.object(m, "check_public_bytes") as verify:
+            url = mirror.ensure_asset(release, "abcd.zip", Path("unused"), 42, OID)
+            call.assert_not_called()
+            verify.assert_called_once_with(url, 42, OID)
+            verify.side_effect = m.MirrorError("hash mismatch")
+            with self.assertRaises(m.MirrorError):
+                mirror.ensure_asset(release, "abcd.zip", Path("unused"), 42, OID)
+            call.assert_not_called()
+
+    def test_public_download_checks_content_not_just_status(self):
+        response = Mock()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        response.iter_content.return_value = [b"old"]
+        digest = "sha256:" + hashlib.sha256(b"new").hexdigest()
+        with patch.object(m.requests, "get", return_value=response), patch.object(m.time, "sleep"):
+            with self.assertRaises(m.MirrorError):
+                m.check_public_bytes("https://example.invalid/asset", 3, digest)
+            response.iter_content.return_value = [b"new"]
+            m.check_public_bytes("https://example.invalid/asset", 3, digest)
+
+    def test_tag_first_and_branch_preservation_with_bare_remote(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            source, bare, clone = (directory / n for n in ("source", "remote", "clone"))
+            for path in (source, bare):
+                path.mkdir()
+            m.git(source, "init", "-b", "main")
+            m.git(source, "config", "user.name", "tester")
+            m.git(source, "config", "user.email", "test@example.invalid")
+            m.git(bare, "init", "--bare")
+            old_manifest = source / "gitee-update.json"
+            old_manifest.write_text(json.dumps({"tag_name": "v0.2.0"}))
+            m.git(source, "add", ".")
+            m.git(source, "commit", "-m", "old version")
+            m.git(source, "push", str(bare), "HEAD:refs/heads/main", "HEAD:refs/heads/master")
+            (source / "project.txt").write_text("new source")
+            m.git(source, "add", ".")
+            m.git(source, "commit", "-m", "release")
+            m.git(source, "tag", "-a", TAG, "-m", TAG)
+            m.prepare_branch(source, clone, str(bare), None, TAG)
+            self.assertTrue((clone / "project.txt").is_file())
+            commit = m.push_tag(source, str(bare), None, TAG)
+            self.assertEqual(commit, m.git_output(source, "rev-parse", "HEAD"))
+            self.assertEqual(m.push_tag(source, str(bare), None, TAG), commit)
+            self.assertEqual(m.git_output(bare, "rev-parse", f"refs/tags/{TAG}^{{commit}}"), commit)
+            self.assertNotEqual(m.git_output(bare, "rev-parse", "refs/heads/master"), commit)
+            m.git(source, "tag", "-f", TAG, "HEAD~1")
+            with self.assertRaises(m.MirrorError):
+                m.push_tag(source, str(bare), None, TAG)
+
+
+if __name__ == "__main__":
+    unittest.main()
