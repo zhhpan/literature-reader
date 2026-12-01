@@ -51,6 +51,17 @@ class MirrorTests(unittest.TestCase):
             call.assert_called_once()
             self.assertEqual(call.call_args.args[0], "GET")
 
+    def test_gitee_returns_http_200_null_when_release_missing(self):
+        mirror = m.Gitee("owner/project", TAG, "token")
+        release = {"id": 42, "tag_name": TAG, "target_commitish": OID}
+        with patch.object(mirror, "request", side_effect=[
+            Mock(status_code=200, json=lambda: None),
+            Mock(status_code=201, json=lambda: None),
+            Mock(status_code=200, json=lambda: release),
+        ]) as call, patch.object(m.time, "sleep"):
+            self.assertEqual(mirror.get_or_create_release(OID), release)
+            self.assertEqual([args.args[0] for args in call.call_args_list], ["GET", "POST", "GET"])
+
     def test_reuse_public_attachment_never_deletes_or_reuploads(self):
         mirror = m.Gitee("owner/project", TAG, "token")
         release = {"id": 42, "assets": [{"name": "abcd.zip"}]}

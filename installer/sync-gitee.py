@@ -116,14 +116,24 @@ class Gitee:
     def get_or_create_release(self, commit):
         path = f"/releases/tags/{self.tag}"
         response = self.request("GET", path, (200, 404), timeout=60)
-        if response.status_code == 404:
+        release = None if response.status_code == 404 else response.json()
+        if release is None:
             response = self.request(
                 "POST", "/releases", (200, 201), timeout=60,
                 data={"tag_name": self.tag, "name": self.tag,
                       "body": f"Mirror of the published GitHub release {self.tag}.",
                       "prerelease": "false", "target_commitish": commit},
             )
-        release = response.json()
+            release = response.json()
+            if release is None:
+                for _ in range(3):
+                    time.sleep(2)
+                    response = self.request("GET", path, (200, 404), timeout=60)
+                    release = None if response.status_code == 404 else response.json()
+                    if release is not None:
+                        break
+        if not isinstance(release, dict) or not release.get("id"):
+            raise MirrorError("Gitee did not return release metadata for the requested tag")
         if (release.get("tag_name") != self.tag or release.get("prerelease")
                 or release.get("target_commitish") not in (self.tag, commit)):
             raise MirrorError("existing Gitee release does not match the expected tag and commit")
